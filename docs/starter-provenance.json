@@ -1,1 +1,4 @@
-{"source_repository":"neanderhq/starter-nextjs","source_commit":"653646e8d38472fcfcd0e4402a54ed0044a34124","adaptation":"Private freelancer boilerplate with CI and repository lifecycle tooling"}
+{
+  "starter_repository": "neanderhq/neander-app-starter",
+  "starter_commit": "edec86b0572d3718a31597605bba4371604dc116"
+}
