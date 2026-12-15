@@ -5,7 +5,7 @@ import sys
 from urllib.error import HTTPError
 from urllib.request import urlopen
 
-starter = "nextjs"
+app = "harborstep"
 origin, = sys.argv[1:]
 
 
@@ -19,7 +19,7 @@ def get(route):
 
 
 status, mime, body = get("/")
-assert status == 200 and "text/html" in mime and b"Ready to build." in body
+assert status == 200 and "text/html" in mime and b"Customer onboarding" in body
 asset = re.search(rb'src="([^"?]+\.js(?:\?[^" ]*)?)"', body)
 assert asset, "The HTML must reference a production JS asset"
 asset_status, asset_mime, _ = get(asset[1].decode())
@@ -28,4 +28,5 @@ status, mime, body = get("/api/health")
 assert status == 200 and "application/json" in mime and json.loads(body)["status"] == "ok"
 status, mime, body = get("/api/missing")
 assert status == 404
-print(f"{starter}: production smoke passed")
+assert get("/api/workspace")[0] == 401
+print(f"{app}: production smoke passed")
