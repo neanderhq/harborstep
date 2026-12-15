@@ -25,6 +25,7 @@ const checks = {
   'contact-evidence-and-comment': 'unverified', 'phone-layout-smoke': 'unverified',
   'app-first-invitation-email': 'unverified', 'app-replacement-invitation-email': 'unverified',
   'app-reminder-email': 'unverified', 'oidc-email-inventory': 'unverified',
+  'replacement-invitation-redemption': 'unverified',
 };
 const emailEvidence = {};
 const emailChecklist = 'Use the PR checklist for sender, recipient context, subject, HTML/text URL parity and actual client checks at 375 and 640 pixels with images disabled.';
@@ -69,16 +70,24 @@ async function recordEmail(kind, description) {
   checks[kind] = 'operator-evidence-recorded';
 }
 
-async function contact(name, address, project) {
+async function contact(name, address, project, replacement = false) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   page.setDefaultTimeout(15000);
   await page.goto(origin);
-  await confirm(`In the ${name} browser, open the actual Harborstep email invitation for ${run} at ${origin}, then sign in as the designated contact. Keep the invite link and credentials in the browser.`);
+  await confirm(`In the ${name} browser, open the ${replacement ? 'superseded first' : 'actual'} Harborstep email invitation for ${run} at ${origin}, then sign in as the designated contact. Keep the invite link and credentials in the browser.`);
   assert.equal(new URL(page.url()).origin, origin);
   const result = await (await get(page)).json();
   assert.equal(result.actor.lead, false);
   assert.equal(result.actor.email, address);
-  await page.getByRole('button', { name: 'Accept invitation' }).click({ timeout: 8000 });
+  const invitation = page.getByRole('region', { name: 'Project invitation' });
+  const accept = invitation.getByRole('button', { name: 'Accept invitation', exact: true });
+  await accept.click({ timeout: 8000 });
+  if (replacement) {
+    assert.match(await invitation.getByRole('alert').textContent(), /This invitation is unavailable/);
+    await confirm(`In the same browser, open the delivered invitation marked update 1 for ${project.name}. Confirm its recipient and project match the first email.`);
+    assert.equal(new URL(page.url()).origin, origin);
+    await accept.click({ timeout: 8000 });
+  }
   await page.waitForURL(url => url.origin === origin && url.searchParams.get('project') === project.id);
   await page.getByRole('heading', { name: project.name }).waitFor();
   return page;
@@ -160,10 +169,17 @@ try {
   await lead.goto(origin + '/?project=' + cedar.id);
   await lead.getByRole('button', { name: 'Invite contact' }).click();
   await lead.getByLabel('Contact email').fill(cedarEmail);
-  await lead.getByRole('button', { name: 'Send invitation' }).click();
+  await lead.getByRole('form', { name: 'Invite a customer contact' })
+    .getByRole('button', { name: 'Send invitation', exact: true }).click();
   await lead.getByText(/Invitation (accepted|saved)/).waitFor();
+  step = 'replacement-invitation-redemption';
+  await confirm(`Wait for the first invitation for ${cedar.name} in the designated Cedar inbox. Keep it available to test its superseded link.`);
+  const replacement = await cli(lead, { action: 'invite', project: cedar.id, email: cedarEmail });
+  assert.ok(['queued', 'accepted'].includes(replacement.delivery));
+  const cedarContact = await contact('Cedar Tools', cedarEmail, cedar, true);
+  checks[step] = 'passed';
+  step = 'go-live';
   await cli(lead, { action: 'invite', project: vale.id, email: valeEmail });
-  const cedarContact = await contact('Cedar Tools', cedarEmail, cedar);
   const valeContact = await contact('Vale Studio', valeEmail, vale);
 
   step = 'saved-launch-isolation';

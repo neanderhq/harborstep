@@ -20,6 +20,11 @@ Apply [the migration](../db/001_harborstep.sql) using the operator's database mi
 
 Start scheduled checks throughout the day to drain invitations and due or overdue reminders. The app deduplicates reminders by environment database, UTC date, project, task and current owner. Before attempting delivery it skips obsolete assignments and completed work. The endpoint returns a retryable response when send failures or more queued deliveries remain. A reminder retries with its original provider key and payload for up to 23 hours from its first handoff attempt. Until acceptance is confirmed, the affected task cannot be reassigned and no new reminder key is issued for that recipient and task. A handoff still unconfirmed after the retry window requires provider reconciliation before reassignment can resume. A lead can send a fresh invitation if earlier delivery expires. Preview/staging qualification requires actual inbox delivery and correct links, including the identity provider's verification or recovery mail if used.
 
+A confirmed rejection of the first handoff releases the reassignment block. A
+rejected retry leaves any earlier unknown outcome in place. Scheduler results
+include an `unconfirmed` count when ineligible or out-of-window handoffs need
+provider reconciliation. Those rows do not consume the delivery batch.
+
 Evidence bytes go to storage by opaque object key. The app checks project membership, task ownership and visibility before serving a download. If an upload succeeds and its database write fails, the resulting orphan remains private and has no downloadable app record. Operators can compare stored object keys with the attachment records before removing orphans. Use the normal DB backup and private bucket retention policies for operational recovery.
 
 ## Synthetic first use

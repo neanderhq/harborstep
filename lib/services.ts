@@ -17,8 +17,12 @@ export function origin() {
   return url.origin;
 }
 
+function integrationResponse(url: string | URL, options: RequestInit) {
+  return fetch(url, { ...options, cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(integrationTimeout) });
+}
+
 export function integration<T>(url: string | URL, options: RequestInit = {}) {
-  return fetch(url, { ...options, cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(integrationTimeout) })
+  return integrationResponse(url, options)
     .then(async response => {
       if (!response.ok) throw new AppError(502, 'A connected service is unavailable. Try again.');
       return await response.json() as T;
@@ -77,30 +81,44 @@ export function mailMessage(mail: Mail, projectName: string) {
     'An onboarding task needs attention';
   const caption = invite ? `You’ve been invited to ${projectName}.` : `An assigned task in ${projectName} needs your attention.`;
   const label = invite ? 'Open invitation' : 'Open task';
-  const detail = invite ? 'Sign in using the email address that received this invitation. The link expires after seven days. If you receive updated invitations, use the one with the highest update number.' :
+  const detail = invite ? `Sign in using the email address that received this invitation. The link expires after seven days. For ${projectName}, use the invitation with the highest update number. If the link is unavailable, ask this project’s lead for a new invitation.` :
     'Sign in with your Harborstep account to review the task.';
   const escape = (text: string) => text.replace(/[&<>"']/g, char => (
     { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char] ?? char
   ));
-  const htmlCaption = caption.split(/(\s+)/u).map(part =>
+  const wrapHtml = (text: string) => text.split(/(\s+)/u).map(part =>
     (part.match(/\S{1,16}/gu) ?? [part]).map(escape).join('<wbr>')).join('');
   return {
-    subject: invite ? `Harborstep · ${heading}` : `Harborstep · Task reminder for ${projectName.replace(/\s+/gu, ' ')}`,
+    subject: `Harborstep · ${invite ? heading : 'Task reminder'} for ${projectName.replace(/\s+/gu, ' ')}`,
     text: `Harborstep\n\n${heading}\n${caption}\n\n${label}: ${url.href}\n\n${detail}`,
-    html: `<!doctype html><html lang="en"><meta name="viewport" content="width=device-width,initial-scale=1"><body style="margin:0;background:#f5f5f5;color:#171717;font:16px/1.6 system-ui,sans-serif"><main style="box-sizing:border-box;max-width:560px;margin:24px auto;background:#fff;padding:24px;border:1px solid #e5e5e5;border-radius:10px"><p><strong>Harborstep</strong></p><h1 style="font-size:23px;line-height:1.3">${heading}</h1><p style="overflow-wrap:anywhere;word-break:break-word">${htmlCaption}</p><p><a style="display:inline-block;background:#171717;color:white;padding:10px 16px;border-radius:6px" href="${escape(url.href)}">${label}</a></p><p>${detail}</p></main></body></html>`,
+    html: `<!doctype html><html lang="en"><meta name="viewport" content="width=device-width,initial-scale=1"><body style="margin:0;background:#f5f5f5;color:#171717;font:16px/1.6 system-ui,sans-serif"><main style="box-sizing:border-box;max-width:560px;margin:24px auto;background:#fff;padding:24px;border:1px solid #e5e5e5;border-radius:10px"><p><strong>Harborstep</strong></p><h1 style="font-size:23px;line-height:1.3">${heading}</h1><p style="overflow-wrap:anywhere;word-break:break-word">${wrapHtml(caption)}</p><p><a style="display:inline-block;background:#171717;color:white;padding:10px 16px;border-radius:6px" href="${escape(url.href)}">${label}</a></p><p style="overflow-wrap:anywhere;word-break:break-word">${wrapHtml(detail)}</p></main></body></html>`,
   };
+}
+
+function eligibleReminder(mail: Mail, state: Workspace, leads: Lead[], now: Date) {
+  const project = state.projects.find(item => item.id === mail.project);
+  return project && currentRecipient(project, project.tasks.find(task => task.id === mail.task), leads, now) === mail.to &&
+    !state.mail.some(item => item.kind === 'reminder' && item.project === mail.project && item.task === mail.task &&
+      item.to === mail.to && item.sent?.slice(0, 10) === date(now));
+}
+
+function deliverableMail(mail: Mail, state: Workspace, leads: Lead[], now: Date) {
+  return pendingMail(mail, mailCutoff(now)) &&
+    (mail.kind !== 'reminder' || eligibleReminder(mail, state, leads, now));
 }
 
 export async function deliver(batchSize = 20, messageId?: string) {
   const now = new Date();
-  const cutoff = mailCutoff(now);
-  const { state } = await read();
-  const candidates = state.mail.filter(item => pendingMail(item, cutoff) &&
+  const { state, leads } = await read();
+  const candidates = state.mail.filter(item => deliverableMail(item, state, leads, now) &&
     (!messageId || item.id === messageId));
+  const attempted = new Set<string>();
   let sent = 0;
   let failed = 0;
   for (const candidate of candidates.slice(0, batchSize)) {
+    attempted.add(candidate.id);
     let handoffKey: string | undefined;
+    let firstHandoffRejected = false;
     try {
       // Persist the exact provider body before the first attempt so retries can reuse its key.
       const payload = await change((current, leads) => {
@@ -108,15 +126,8 @@ export async function deliver(batchSize = 20, messageId?: string) {
         if (!mail || (mail.reminderHandoff && mail.reminderHandoff.expires > new Date().toISOString())) return;
         const project = current.projects.find(item => item.id === mail.project);
         if (!project) return;
-        const task = project.tasks.find(item => item.id === mail.task);
         if (mail.kind === 'reminder') {
-          const time = new Date();
-          if (currentRecipient(project, task, leads, time) !== mail.to || current.mail.some(item =>
-            item.kind === 'reminder' && item.project === mail.project && item.task === mail.task &&
-            item.to === mail.to && item.sent?.slice(0, 10) === date(time))) {
-            if (!mail.reminderAttemptedAt) current.mail = current.mail.filter(item => item.id !== mail.id);
-            return;
-          }
+          if (!eligibleReminder(mail, current, leads, new Date())) return;
           mail.privateReminder = true;
         }
         mail.payload ??= JSON.stringify({
@@ -125,35 +136,47 @@ export async function deliver(batchSize = 20, messageId?: string) {
         return mail.payload;
       });
       if (!payload) continue;
+      const authorization = `Bearer ${setting('RESEND_API_KEY')}`;
+      let firstHandoff = false;
       if (candidate.kind === 'reminder') {
         const key = id();
         handoffKey = key;
         // Claim through the same revision check as task edits, then send while reassignment is fenced.
-        const expires = await change((workspace, leads) => {
+        const handoff = await change((workspace, leads) => {
           const time = new Date();
-          const project = workspace.projects.find(item => item.id === candidate.project);
           const queued = workspace.mail.find(item => item.id === candidate.id);
-          if (!queued || !pendingMail(queued, mailCutoff(time)) || !project ||
-            (queued.reminderHandoff && queued.reminderHandoff.expires > time.toISOString()) ||
-            currentRecipient(project, project.tasks.find(task => task.id === candidate.task), leads, time) !== candidate.to) return;
+          if (!queued || !deliverableMail(queued, workspace, leads, time) ||
+            (queued.reminderHandoff && queued.reminderHandoff.expires > time.toISOString())) return;
           const expires = new Date(time.getTime() + 60_000).toISOString();
+          const first = !queued.reminderAttemptedAt;
           // A retry lease can expire. Unconfirmed acceptance must still fence reassignment and new provider keys.
           queued.reminderAttemptedAt ??= time.toISOString();
           queued.reminderHandoff = { key, expires };
-          return expires;
+          return { expires, first };
         });
-        if (!expires) continue;
+        if (!handoff) continue;
+        firstHandoff = handoff.first;
         // Leave the full integration timeout before the lease can expire.
-        if (Date.parse(expires) - Date.now() < integrationTimeout) throw new AppError(409, 'Reminder handoff expired.');
+        if (Date.parse(handoff.expires) - Date.now() < integrationTimeout) {
+          firstHandoffRejected = firstHandoff;
+          throw new AppError(409, 'Reminder handoff expired.');
+        }
       }
-      await integration('https://api.resend.com/emails', {
+      const response = await integrationResponse('https://api.resend.com/emails', {
         method: 'POST',
         headers: {
-          Authorization: `Bearer ${setting('RESEND_API_KEY')}`, 'Content-Type': 'application/json',
+          Authorization: authorization, 'Content-Type': 'application/json',
           'Idempotency-Key': `harborstep-${candidate.id}`,
         },
         body: payload,
       });
+      if (!response.ok) {
+        // A rejected retry cannot establish the outcome of an earlier ambiguous request.
+        firstHandoffRejected = firstHandoff && [400, 401, 403, 422, 429].includes(response.status);
+        throw new AppError(502, 'The mail service did not accept the request.');
+      }
+      const accepted = await response.json() as { id?: string };
+      if (!accepted.id) throw new AppError(502, 'The mail service did not confirm acceptance.');
       const saved = await change(workspace => {
         const row = workspace.mail.find(item => item.id === candidate.id);
         if (!row || (handoffKey && row.reminderHandoff?.key !== handoffKey)) return false;
@@ -172,7 +195,10 @@ export async function deliver(batchSize = 20, messageId?: string) {
         await change(workspace => {
           const row = workspace.mail.find(item => item.id === candidate.id);
           if (row?.reminderHandoff && row.reminderHandoff.key !== handoffKey) return;
-          if (row) delete row.reminderHandoff;
+          if (row) {
+            delete row.reminderHandoff;
+            if (firstHandoffRejected) delete row.reminderAttemptedAt;
+          }
           deferMail(workspace, candidate.id);
         });
       } catch {
@@ -180,7 +206,19 @@ export async function deliver(batchSize = 20, messageId?: string) {
       }
     }
   }
-  return { sent, failed, remaining: Math.max(0, candidates.length - batchSize) };
+  const latest = await read();
+  const checkedAt = new Date();
+  let remaining = 0;
+  let unconfirmed = 0;
+  for (const mail of latest.state.mail) {
+    if (messageId && mail.id !== messageId) continue;
+    if (deliverableMail(mail, latest.state, latest.leads, checkedAt)) {
+      if (!attempted.has(mail.id)) remaining++;
+    } else if (!mail.sent && mail.reminderAttemptedAt) {
+      unconfirmed++;
+    }
+  }
+  return { sent, failed, remaining, ...(unconfirmed ? { unconfirmed } : {}) };
 }
 
 export async function invitationDelivery(messageId: string) {

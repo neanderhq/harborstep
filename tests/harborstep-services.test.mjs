@@ -259,9 +259,14 @@ test('a timed-out provider handoff fences reassignment until acceptance is recon
   const lateAcceptance = Promise.withResolvers();
   let providerAcceptance;
   let first = true;
+  let rejectRetry = true;
   const fixture = mailFixture(t, state, {
     send(payload) {
-      if (payload.to[0] !== former || !first) return;
+      if (payload.to[0] !== former) return;
+      if (!first) {
+        if (rejectRetry) return new Response(null, { status: 422 });
+        return;
+      }
       first = false;
       const { key, body } = fixture.requests.at(-1);
       providerAcceptance = lateAcceptance.promise.then(() => fixture.accepted.set(key, body));
@@ -276,10 +281,14 @@ test('a timed-out provider handoff fences reassignment until acceptance is recon
   t.mock.timers.tick(61_000);
   assert.equal(fixture.accepted.size, 0);
   await assert.rejects(reassign(), { status: 409, message: /delivery is unconfirmed/ });
+  assert.equal((await deliver()).failed, 1);
+  await assert.rejects(reassign(), { status: 409, message: /delivery is unconfirmed/ });
+  rejectRetry = false;
   lateAcceptance.resolve();
   await providerAcceptance;
   assert.equal((await deliver()).sent, 1);
   assert.deepEqual(fixture.requests[0], fixture.requests[1]);
+  assert.deepEqual(fixture.requests[0], fixture.requests[2]);
   await reassign();
   for (let tick = 0; tick < 2; tick++) {
     await change((workspace, leads) => queueReminders(workspace, leads, new Date()));
@@ -318,19 +327,74 @@ test('an unresolved reminder past the provider retry window retains the fence wi
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-10-01T12:00:00Z') });
   const state = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
   queueReminders(state, [lead], new Date());
+  const lateAcceptance = Promise.withResolvers();
+  let providerAcceptance;
   const fixture = mailFixture(t, state, {
-    send() { throw new DOMException('Local request timed out', 'TimeoutError'); },
+    send() {
+      const { key, body } = fixture.requests.at(-1);
+      providerAcceptance = lateAcceptance.promise.then(() => fixture.accepted.set(key, body));
+      throw new DOMException('Local request timed out', 'TimeoutError');
+    },
   });
   assert.equal((await deliver()).failed, 1);
   t.mock.timers.tick(8 * 24 * 3_600_000);
   await change((workspace, leads) => queueReminders(workspace, leads, new Date()));
-  assert.equal((await deliver()).sent, 0);
+  assert.deepEqual(await deliver(), { sent: 0, failed: 0, remaining: 0, unconfirmed: 1 });
   assert.equal(fixture.requests.length, 1);
   assert.equal(fixture.workspace().mail.length, 1);
   await assert.rejects(change((workspace, leads) => {
     const task = workspace.projects[0].tasks[0];
     apply(workspace, lead, { ...task, version: 0, action: 'edit-task', project: 'project', task: 'task', assignee: current }, leads);
   }), { status: 409, message: /delivery is unconfirmed/ });
+  lateAcceptance.resolve();
+  await providerAcceptance;
+  assert.deepEqual(await deliver(), { sent: 0, failed: 0, remaining: 0, unconfirmed: 1 });
+  assert.equal(fixture.requests.length, 1);
+  assert.equal(fixture.accepted.size, 1);
+});
+
+test('a confirmed initial provider rejection lets the lead reassign and notify only the new owner', async t => {
+  const state = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
+  queueReminders(state, [lead], new Date());
+  const fixture = mailFixture(t, state, {
+    send(payload) { if (payload.to[0] === former) return new Response(null, { status: 422 }); },
+  });
+  assert.equal((await deliver()).failed, 1);
+  assert.equal(fixture.workspace().mail[0].reminderAttemptedAt, undefined);
+  await change((workspace, leads) => {
+    const [task] = workspace.projects[0].tasks;
+    apply(workspace, lead, { ...task, version: 0, action: 'edit-task', project: 'project', task: 'task', assignee: current }, leads);
+    queueReminders(workspace, leads, new Date());
+  });
+  assert.deepEqual(await deliver(), { sent: 1, failed: 0, remaining: 0 });
+  assert.deepEqual(await deliver(), { sent: 0, failed: 0, remaining: 0 });
+  assert.deepEqual([...fixture.accepted.values()].map(body => JSON.parse(body).to[0]), [current]);
+});
+
+test('ineligible attempted reminders leave room for an eligible recipient in the next tick', async t => {
+  const state = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
+  state.projects[0].tasks = Array.from({ length: 21 }, (_, index) => ({
+    ...structuredClone(project.tasks[0]), id: 'task-' + index, assignee: index === 20 ? current : former,
+  }));
+  queueReminders(state, [lead], new Date());
+  const fixture = mailFixture(t, state, {
+    send(payload) { if (payload.to[0] === former) throw new DOMException('Local request timed out', 'TimeoutError'); },
+  });
+  assert.deepEqual(await deliver(), { sent: 0, failed: 20, remaining: 1 });
+  await change(workspace => {
+    const tasks = workspace.projects[0].tasks;
+    for (const [index, task] of tasks.slice(0, 20).entries()) {
+      if (index % 2) task.completedAt = new Date().toISOString();
+      else task.due = '9999-01-01';
+    }
+    // Keep the ineligible handoffs ahead of the eligible item in the persisted queue.
+    workspace.mail.push(workspace.mail.shift());
+  });
+  assert.equal(fixture.workspace().mail.at(-1).to, current);
+  assert.deepEqual(await deliver(), { sent: 1, failed: 0, remaining: 0, unconfirmed: 20 });
+  assert.deepEqual(await deliver(), { sent: 0, failed: 0, remaining: 0, unconfirmed: 20 });
+  assert.equal(fixture.requests.length, 21);
+  assert.deepEqual([...fixture.accepted.values()].map(body => JSON.parse(body).to[0]), [current]);
 });
 
 test('a queued reminder retries across midnight without sending the next daily reminder early', async t => {
@@ -404,7 +468,7 @@ test('an invitation replaced during provider acceptance reports supersession and
   const release = Promise.withResolvers();
   const fixture = mailFixture(t, state, {
     async send(payload) {
-      if (payload.subject === 'Harborstep · Your onboarding invitation') {
+      if (payload.subject === `Harborstep · Your onboarding invitation for ${longName}`) {
         atProvider.resolve();
         await release.promise;
       }
@@ -428,7 +492,7 @@ test('an invitation replaced during provider acceptance reports supersession and
     assert.equal(await firstDelivery, 'superseded');
   }
   assert.deepEqual([...fixture.accepted.values()].map(body => JSON.parse(body).subject), [
-    'Harborstep · Updated onboarding invitation 1', 'Harborstep · Your onboarding invitation',
+    `Harborstep · Updated onboarding invitation 1 for ${longName}`, `Harborstep · Your onboarding invitation for ${longName}`,
   ]);
   const replacement = JSON.parse([...fixture.accepted.values()][0]);
   assert.match(replacement.text, new RegExp('invite=' + secondToken));
@@ -450,7 +514,7 @@ test('invitation update numbers survive expiry, unrelated invitations and mail p
   const replacement = await invite(recipient.email);
   const expiredToken = tokenFor(replacement);
   assert.equal(await invitationDelivery(replacement), 'accepted');
-  assert.match(JSON.parse(fixture.requests.at(-1).body).subject, /invitation 1$/);
+  assert.match(JSON.parse(fixture.requests.at(-1).body).subject, /invitation 1 for /);
 
   t.mock.timers.tick(8 * 86_400_000);
   await invite('unrelated@example.test');
@@ -460,14 +524,46 @@ test('invitation update numbers survive expiry, unrelated invitations and mail p
   const freshToken = tokenFor(fresh);
   assert.equal(await invitationDelivery(fresh), 'accepted');
   const message = JSON.parse(fixture.requests.at(-1).body);
-  assert.match(message.subject, /invitation 2$/);
+  assert.match(message.subject, /invitation 2 for /);
   for (const body of [message.text, message.html]) {
-    assert.match(body, /use the one with the highest update number/);
+    assert.ok(body.replaceAll('<wbr>', '').includes(`For ${longName}, use the invitation with the highest update number`));
     assert.ok(body.includes('invite=' + freshToken));
   }
   const redeem = token => change((workspace, leads) => apply(workspace, recipient, { action: 'redeem', token }, leads));
   await assert.rejects(redeem(expiredToken), { status: 410 });
   assert.equal(await redeem(freshToken), 'project');
+});
+
+test('replacement emails distinguish two projects with different update numbers for the same recipient', async t => {
+  const cedar = { ...structuredClone(project), name: 'Cedar Tools' };
+  const vale = { ...structuredClone(project), id: 'vale', name: 'Vale Studio' };
+  const fixture = mailFixture(t, { plans: [], projects: [cedar, vale], invites: [], mail: [] });
+  const recipient = { email: 'new@example.test', subject: 'new' };
+  const send = async project => {
+    const id = await change((workspace, leads) => apply(workspace, lead, {
+      action: 'invite', project: project.id, email: recipient.email,
+    }, leads));
+    const token = fixture.workspace().mail.find(mail => mail.id === id).token;
+    assert.equal(await invitationDelivery(id), 'accepted');
+    return { token, ...JSON.parse(fixture.requests.at(-1).body) };
+  };
+  const obsolete = [await send(cedar), await send(vale)];
+  await send(cedar);
+  for (const [project, update] of [[cedar, 2], [vale, 1]]) {
+    const { token, subject, to, html, text } = await send(project);
+    assert.equal(subject, `Harborstep · Updated onboarding invitation ${update} for ${project.name}`);
+    assert.deepEqual(to, [recipient.email]);
+    for (const body of [html, text]) {
+      assert.ok(body.replaceAll('<wbr>', '').includes(project.name));
+      assert.ok(body.includes(`For ${project.name}, use the invitation with the highest update number.`));
+      assert.ok(body.includes('ask this project’s lead for a new invitation'));
+      assert.ok(body.includes(`${appOrigin}/?invite=${token}`));
+    }
+    assert.equal(await change((workspace, leads) => apply(workspace, recipient, { action: 'redeem', token }, leads)), project.id);
+  }
+  for (const { token } of obsolete) {
+    await assert.rejects(change((workspace, leads) => apply(workspace, recipient, { action: 'redeem', token }, leads)), { status: 410 });
+  }
 });
 
 test('provider acceptance is superseded if replacement commits before reading the response status', async t => {

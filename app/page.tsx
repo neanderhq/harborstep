@@ -12,7 +12,8 @@ type View = { section: string; project: string; task: string; invite: string; fo
 const api = '/api/workspace';
 const home: View = { section: 'projects', project: '', task: '', invite: '' };
 const refreshInterval = 5_000;
-const contactSnapshotLifetime = 10_000;
+const snapshotLifetime = 10_000;
+const reconnecting = <p className="notice" role="status">Your work is temporarily unavailable. Reconnecting…</p>;
 
 function locationView(): View {
   const query = new URLSearchParams(window.location.search);
@@ -216,15 +217,26 @@ function TaskEditor({ task, project, options, run, pending, close }: {
   </form>;
 }
 
-function TaskDetail({ project, task, data, run, upload, pending }: {
-  project: Project; task: Task; data: Data; run: Run;
+function TaskDetail({ project, task, data, run, upload, pending, expired }: {
+  project: Project; task: Task; data: Data; run: Run; expired: boolean;
   upload: (project: string, task: string, file: File, visibility: string, key: string) => Promise<boolean>; pending: boolean;
 }) {
   const [editing, setEditing] = useState(false);
+  const [file, setFile] = useState<File>();
+  const [text, setText] = useState('');
   const detailTitle = useRef<HTMLHeadingElement>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
   const evidenceKey = useRef('');
   const commentKey = useRef('');
   useEffect(() => { detailTitle.current?.focus(); }, []);
+  useEffect(() => {
+    const input = fileInput.current;
+    if (!input || !file || input.files?.length) return;
+    const selection = new DataTransfer();
+    selection.items.add(file);
+    input.files = selection.files;
+  }, [expired, file]);
+  if (expired) return null;
   const status = taskStatus(task, data.today);
   const action = (name: string) => ({ action: name, project: project.id, task: task.id });
   const contactAudience = 'Project leads and the assigned contact can see this. If the task is reassigned, the new contact can see it.';
@@ -259,16 +271,20 @@ function TaskDetail({ project, task, data, run, upload, pending }: {
           event.preventDefault();
           const target = event.currentTarget;
           const form = new FormData(target);
-          const file = form.get('file');
-          if (!(file instanceof File)) return;
+          if (!file) return;
           evidenceKey.current ||= crypto.randomUUID();
           if (await upload(project.id, task.id, file, String(form.get('visibility') ?? 'customer'), evidenceKey.current)) {
             target.reset();
+            if (fileInput.current) fileInput.current.value = '';
+            setFile(undefined);
             evidenceKey.current = '';
           }
         }}>
-          <label>Evidence file (up to 8 MB)<input type="file" name="file" required
-            aria-describedby={data.actor.lead ? undefined : 'evidence-audience'} onChange={() => { evidenceKey.current = ''; }} /></label>
+          <label>Evidence file (up to 8 MB)<input ref={fileInput} type="file" name="file" required disabled={pending}
+            aria-describedby={data.actor.lead ? undefined : 'evidence-audience'} onChange={event => {
+              setFile(event.currentTarget.files?.[0]);
+              evidenceKey.current = '';
+            }} /></label>
           {data.actor.lead && <label>Visibility<select name="visibility">
             <option value="lead">Internal only</option>{task.owner === 'customer' && <option value="customer">Share with assigned contact</option>}
           </select></label>}
@@ -286,8 +302,9 @@ function TaskDetail({ project, task, data, run, upload, pending }: {
           const target = event.currentTarget;
           const form = new FormData(target);
           commentKey.current ||= crypto.randomUUID();
-          if (await run({ ...action('comment'), text: form.get('text'), visibility: form.get('visibility'), creationKey: commentKey.current })) {
+          if (await run({ ...action('comment'), text, visibility: form.get('visibility'), creationKey: commentKey.current })) {
             target.reset();
+            setText('');
             commentKey.current = '';
           }
         }}>
@@ -295,7 +312,8 @@ function TaskDetail({ project, task, data, run, upload, pending }: {
             <option value="lead">Internal only</option>
             {task.owner === 'customer' && <option value="customer">Share with assigned contact</option>}
           </select></label>}
-          <label>Comment<textarea name="text" maxLength={3000} required rows={2}
+          <label>Comment<textarea name="text" maxLength={3000} required rows={2} disabled={pending} value={text}
+            onChange={event => { setText(event.currentTarget.value); commentKey.current = ''; }}
             aria-describedby={data.actor.lead ? undefined : 'comment-audience'} /></label>
           <div><button disabled={pending}>Post comment</button></div>
         </form>
@@ -304,9 +322,9 @@ function TaskDetail({ project, task, data, run, upload, pending }: {
   </section>;
 }
 
-function ProjectDetail({ project, taskId, data, run, upload, pending, open, focusOnOpen }: {
+function ProjectDetail({ project, taskId, data, run, upload, pending, open, focusOnOpen, expired }: {
   project: Project; taskId: string; data: Data; run: Run; upload: Parameters<typeof TaskDetail>[0]['upload'];
-  pending: boolean; open: (project: string, task?: string) => void; focusOnOpen?: boolean;
+  pending: boolean; open: (project: string, task?: string) => void; focusOnOpen?: boolean; expired: boolean;
 }) {
   const [inviting, setInviting] = useState<{ key: string; email: string } | null>(null);
   const projectTitle = useRef<HTMLHeadingElement>(null);
@@ -317,7 +335,7 @@ function ProjectDetail({ project, taskId, data, run, upload, pending, open, focu
   const selected = project.tasks.find(task => task.id === taskId);
   const complete = project.tasks.filter(task => task.completedAt).length;
   return <>
-    <div className="page-title"><div>
+    {expired ? reconnecting : <><div className="page-title"><div>
       <div className="title-status"><h1 ref={projectTitle} tabIndex={-1}>{project.name}</h1><Badge kind={project.liveAt ? 'good' : ''}>{project.liveAt ? 'Live' : 'In progress'}</Badge></div>
       <p>{project.customer}{project.plan && ' · ' + project.plan}</p>
     </div>{data.actor.lead && <div className="inline-actions">
@@ -344,12 +362,12 @@ function ProjectDetail({ project, taskId, data, run, upload, pending, open, focu
         Also transfer unfinished tasks from contacts whose invitations are no longer active
       </label>
       <div className="form-actions full"><button type="button" onClick={() => setInviting(null)}>Cancel</button><button className="primary" disabled={pending}>Send invitation</button></div>
-    </form>}
+    </form>}</>}
     {selected ? <div className="selected-task">
-      <button className="breadcrumb" onClick={() => open(project.id)}><Icon name="back" /> All tasks</button>
-      <TaskDetail key={selected.id} project={project} task={selected} data={data} run={run} upload={upload} pending={pending} />
-    </div> : taskId && <Empty>This task is unavailable.</Empty>}
-    <section className="surface collection" aria-label="Milestones and tasks">
+      {!expired && <button className="breadcrumb" onClick={() => open(project.id)}><Icon name="back" /> All tasks</button>}
+      <TaskDetail key={selected.id} project={project} task={selected} data={data} run={run} upload={upload} pending={pending} expired={expired} />
+    </div> : !expired && taskId && <Empty>This task is unavailable.</Empty>}
+    {!expired && <section className="surface collection" aria-label="Milestones and tasks">
       <div className="section-head"><h2>Milestones</h2><span className="muted">{complete} of {project.tasks.length} tasks complete</span></div>
       {!milestones.length && <Empty>No tasks assigned to you yet.</Empty>}
       {milestones.map(milestone => <div className="milestone" key={milestone}>
@@ -362,25 +380,26 @@ function ProjectDetail({ project, taskId, data, run, upload, pending, open, focu
           </button>;
         })}
       </div>)}
-    </section>
+    </section>}
   </>;
 }
 
-function Overdue({ data, open }: { data: Data; open: (project: string, task: string) => void }) {
+function Overdue({ data, open, expired }: { data: Data; open: (project: string, task: string) => void; expired: boolean }) {
   const rows = data.projects.flatMap(project => project.tasks.filter(task => !task.completedAt && task.due < data.today)
     .map(task => ({ project, task }))).sort((a, b) => a.task.due.localeCompare(b.task.due));
   return <><div className="page-title"><div><h1>Overdue</h1><p>Review incomplete tasks past their deadline.</p></div></div>
-    <section className="surface collection" aria-label="Overdue tasks">
+    {expired ? <p className="notice" role="status">Overdue tasks are temporarily unavailable. Reconnecting…</p> :
+      <section className="surface collection" aria-label="Overdue tasks">
       {!rows.length && <Empty>No overdue tasks.</Empty>}
       {rows.map(({ project, task }) => <button className="record" key={task.id} onClick={() => open(project.id, task.id)}>
         <span className="record-main"><strong>{task.title}</strong><small>{project.name} · {task.assignee || 'Unassigned'}</small></span>
         <Badge kind="danger">{displayDate(task.due)}</Badge><Icon name="arrow" /></button>)}
-    </section></>;
+    </section>}</>;
 }
 
 export default function Home() {
   const [data, setData] = useState<Data | null>(null);
-  const [expiredContactSnapshot, setExpiredContactSnapshot] = useState<Data | null>(null);
+  const [expiredSnapshot, setExpiredSnapshot] = useState<Data | null>(null);
   const [view, setView] = useState(home);
   const [session, setSession] = useState<'loading' | 'out' | 'in' | 'error'>('loading');
   const [status, setStatus] = useState('');
@@ -394,16 +413,16 @@ export default function Home() {
   const workspaceNav = useRef<HTMLElement>(null);
   const isLead = data?.actor.lead;
   const watchWorkspace = !view.invite && (Boolean(view.project) || view.section === 'overdue' || isLead === false);
-  const contactContentExpired = isLead === false && data === expiredContactSnapshot && !view.invite;
+  const contactContentExpired = isLead === false && data === expiredSnapshot && !view.invite;
 
   useEffect(() => {
-    if (!data || data.actor.lead) return;
-    const expiresAt = Date.now() + contactSnapshotLifetime;
-    const expire = () => setExpiredContactSnapshot(data);
+    if (!data) return;
+    const expiresAt = Date.now() + snapshotLifetime;
+    const expire = () => setExpiredSnapshot(data);
     const expireOnReturn = () => {
       if (Date.now() >= expiresAt) expire();
     };
-    const timer = window.setTimeout(expire, contactSnapshotLifetime);
+    const timer = window.setTimeout(expire, snapshotLifetime);
     window.addEventListener('focus', expireOnReturn);
     document.addEventListener('visibilitychange', expireOnReturn);
     return () => {
@@ -543,7 +562,7 @@ export default function Home() {
   });
 
   function open(project: string, task = '') { navigate({ ...home, project, task }); }
-  const selected = contactContentExpired ? undefined : data?.projects.find(project => project.id === view.project);
+  const selected = data?.projects.find(project => project.id === view.project);
   const destinations = data?.actor.lead ? ['projects', 'plans', 'overdue'] : ['projects'];
   const labels: Record<string, string> = { projects: data?.actor.lead ? 'Projects' : 'Your work', plans: 'Plans', overdue: 'Overdue' };
   const query = new URLSearchParams();
@@ -605,7 +624,7 @@ export default function Home() {
         <button className="desktop-toggle icon-button" onClick={() => setCollapsed(!collapsed)} aria-label="Toggle navigation" aria-controls="navigation" aria-expanded={!collapsed}><Icon name="menu" /></button>
         <button ref={mobileToggle} className="mobile-toggle icon-button" onClick={() => setMobile(!mobile)} aria-label="Toggle navigation" aria-controls="navigation" aria-expanded={mobile}><Icon name="menu" /></button>
         {view.project ? <><button className="breadcrumb" onClick={() => navigate(home)}><Icon name="back" />{labels.projects}</button>
-          <span className="crumb-divider">/</span><span className="current-crumb">{selected?.name || 'Project'}</span></> :
+          <span className="crumb-divider">/</span><span className="current-crumb">{!contactContentExpired && selected?.name || 'Project'}</span></> :
           <span className="current-crumb">{view.invite ? 'Invitation' : labels[view.section] || labels.projects}</span>}
         <details className="account">
           <summary aria-label={'Account for ' + data.actor.name}><span className="avatar">{data.actor.name.slice(0, 1).toUpperCase()}</span><Icon name="arrow" /></summary>
@@ -625,11 +644,12 @@ export default function Home() {
             'This invitation is unavailable. Ask your project lead for a new link.'}</p> :
             <button className="primary" disabled={pending} onClick={() => void run({ action: 'redeem', token: view.invite })}>Accept invitation</button>}
           {invitationFailure !== 'unavailable' && <button disabled={pending} onClick={() => void signOut(true)}>Switch account</button>}
-        </section> : contactContentExpired ? <p className="notice" role="status">Your work is temporarily unavailable. Reconnecting…</p> :
-          view.project ? selected ? <ProjectDetail key={selected.id} project={selected} taskId={view.task} data={data}
-          run={run} upload={upload} pending={pending} open={open} focusOnOpen={view.focusProject} /> : <><h1>Project unavailable</h1><Empty>This project is unavailable.</Empty></> :
+        </section> : selected ? <ProjectDetail key={JSON.stringify([data.actor.email, data.actor.lead, selected.id])} project={selected} taskId={view.task} data={data}
+          run={run} upload={upload} pending={pending} open={open} focusOnOpen={view.focusProject} expired={contactContentExpired} /> :
+          contactContentExpired ? reconnecting :
+          view.project ? <><h1>Project unavailable</h1><Empty>This project is unavailable.</Empty></> :
           view.section === 'plans' && data.actor.lead ? <Plans data={data} run={run} pending={pending} /> :
-          view.section === 'overdue' && data.actor.lead ? <Overdue data={data} open={open} /> :
+          view.section === 'overdue' && data.actor.lead ? <Overdue data={data} open={open} expired={data === expiredSnapshot} /> :
           <ProjectList data={data} run={run} pending={pending} open={open} />}
         {!view.invite && !contactContentExpired && unavailableDeepLink && <p className="feedback">
           <button disabled={pending} onClick={() => void signOut(true)}>Switch account</button>

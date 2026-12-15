@@ -57,3 +57,7 @@ Keep private links and inbox contents out of the PR. The probe records sanitized
 evidence IDs supplied by the operator, with separate entries for the first
 invitation, numbered replacement, reminder, identity inventory, and each
 applicable identity message. A missing record stays unverified.
+The Cedar probe waits for delivery of the first invitation, issues update 1,
+checks rejection of the superseded link, then redeems the replacement from the
+same signed-in contact session. The probe reports redemption separately from
+email-client and sender evidence.

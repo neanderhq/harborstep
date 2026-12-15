@@ -46,7 +46,7 @@ function launch(state) {
   return state.projects[0];
 }
 
-async function session(t, state, actor, { phone = false, loseLaunch = false, loseInvite = false, loseUpload = false, loseAction, failSnapshot } = {}) {
+async function session(t, state, actor, { phone = false, loseLaunch = false, loseInvite = false, loseUpload = false, loseAction, failSnapshot, onUpload } = {}) {
   const context = await browser.newContext({
     viewport: phone ? { width: 375, height: 812 } : { width: 1440, height: 900 },
   });
@@ -75,6 +75,7 @@ async function session(t, state, actor, { phone = false, loseLaunch = false, los
         const task = taskFor(projectFor(state, actor, projectId), actor, taskId);
         const id = request.headers()['x-evidence-key'] ?? 'file';
         if (!task.files.some(file => file.id === id)) task.files.push({ id, name: 'approval.txt', size: 3, visibility: 'customer' });
+        await onUpload?.(id);
         if (loseUpload) {
           loseUpload = false;
           return await route.abort('failed');
@@ -249,7 +250,7 @@ test('the former contact loses the open task and its shared content after reassi
   assert.deepEqual(await page.evaluate(() => window.__contactDocument), { focusChanges: 0, startedFocused: true });
 });
 
-test('stationary Overdue view replaces the former owner after another session reassigns the task', async t => {
+test('stationary Overdue hides stale owners during an outage and recovers without reload', async t => {
   const state = workspace();
   const project = launch(state);
   const replacement = { ...contact, email: 'replacement@example.test', subject: 'replacement' };
@@ -261,7 +262,8 @@ test('stationary Overdue view replaces the former owner after another session re
   task.due = '2020-01-01';
   const editor = await session(t, state, lead);
   await editor.goto(origin);
-  const page = await session(t, state, lead);
+  let outage = false;
+  const page = await session(t, state, lead, { failSnapshot: () => outage });
   const address = origin + '/?view=overdue';
   await page.goto(address);
   await page.bringToFront();
@@ -274,9 +276,13 @@ test('stationary Overdue view replaces the former owner after another session re
     }
   });
   const body = { ...task, action: 'edit-task', project: project.id, task: task.id, assignee: replacement.email };
+  outage = true;
   assert.equal(await editor.evaluate(async payload => (await fetch('/api/workspace', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
   })).status, body), 200);
+  await expect(page.getByText('Overdue tasks are temporarily unavailable. Reconnecting…')).toBeVisible({ timeout: 12_000 });
+  await expect(row).toHaveCount(0);
+  outage = false;
   await expect(row).toContainText(replacement.email, { timeout: 8_000 });
   await expect(row).not.toContainText(contact.email);
   await expect(page).toHaveURL(address);
@@ -568,21 +574,41 @@ test('invitation form retries after a lost response without replacing the first 
   assert.equal(apply(state, contact, { action: 'redeem', token }, leads), project.id);
 });
 
-test('evidence retry keeps its upload key and confirms the saved file', async t => {
+test('a slow contact upload preserves the selected file, unsent comment and upload key through snapshot expiry', async t => {
   const state = workspace();
   const project = launch(state);
   apply(state, lead, { action: 'invite', project: project.id, email: contact.email }, leads);
   apply(state, contact, { action: 'redeem', token: state.mail[0].token }, leads);
-  const page = await session(t, state, contact, { loseUpload: true });
+  const release = Promise.withResolvers();
+  t.after(release.resolve);
+  const keys = [];
+  const page = await session(t, state, contact, { loseUpload: true, async onUpload(key) {
+    keys.push(key);
+    if (keys.length === 1) await release.promise;
+  } });
   await page.goto(origin + '/?project=' + project.id + '&task=' + project.tasks[0].id);
   await page.getByLabel('Evidence file').setInputFiles({ name: 'approval.txt', mimeType: 'text/plain', buffer: Buffer.from('yes') });
   const upload = page.getByRole('button', { name: 'Upload evidence' });
-  await upload.click();
+  const comment = page.getByRole('textbox', { name: 'Comment', exact: true });
+  await comment.fill('Unsent approval details');
+  try {
+    await upload.click();
+    await expect(page.getByText('Your work is temporarily unavailable. Reconnecting…')).toBeVisible({ timeout: 12_000 });
+    await expect(comment).toHaveCount(0);
+  } finally {
+    release.resolve();
+  }
   await expect(page.getByRole('main').getByRole('alert')).toBeVisible();
+  await expect(comment).toHaveValue('Unsent approval details');
+  const file = page.getByLabel('Evidence file');
+  await expect(file).toHaveValue(/approval\.txt$/);
   await upload.click();
   await expect(page.getByText('Evidence uploaded.')).toBeVisible();
   await expect(page.getByRole('link', { name: 'approval.txt' })).toHaveCount(1);
   assert.equal(project.tasks[0].files.length, 1);
+  assert.equal(keys.length, 2);
+  assert.equal(keys[0], keys[1]);
+  await expect(comment).toHaveValue('Unsent approval details');
 });
 
 test('long message captions and their actions fit at 375 and 640 pixels', async t => {
