@@ -138,7 +138,7 @@ test('keyboard launch at phone width moves focus into the saved project', async 
   await expect(page.getByLabel('Customer', { exact: true })).toBeFocused();
   await page.keyboard.type('Cedar Tools');
   await page.keyboard.press('Tab');
-  await expect(page.getByLabel('Plan', { exact: true })).toBeFocused();
+  await expect(page.getByRole('combobox', { name: 'Plan', exact: true })).toBeFocused();
   await page.keyboard.press('Tab');
   await expect(page.getByRole('button', { name: 'Cancel', exact: true })).toBeFocused();
   await page.keyboard.press('Tab');
