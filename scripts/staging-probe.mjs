@@ -56,6 +56,7 @@ async function confirm(prompt) {
 
 async function contact(name, address, project) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  page.setDefaultTimeout(15000);
   await page.goto(origin);
   await confirm(`In the ${name} browser, open the actual Harborstep email invitation for ${run} at ${origin}, then sign in as the designated contact. Keep the invite link and credentials in the browser.`);
   assert.equal(new URL(page.url()).origin, origin);
@@ -71,6 +72,7 @@ async function contact(name, address, project) {
 try {
   browser = await chromium.launch({ headless: false });
   const lead = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  lead.setDefaultTimeout(15000);
   const health = await lead.request.get(origin + '/api/health', { maxRedirects: 0 });
   assert.equal(health.status(), 200);
   assert.deepEqual(await health.json(), { status: 'ok' });
@@ -92,11 +94,32 @@ try {
     { id: 'approve', title: 'Approve checklist', milestone: 'Kickoff', owner: 'customer', days: 0, dependencies: [] },
     { id: 'review', title: 'Internal readiness review', milestone: 'Launch', owner: 'lead', days: 3, dependencies: ['approve'] },
   ];
-  await cli(lead, { action: 'save-plan', name, tasks });
+  await lead.goto(origin + '/?view=plans');
+  await lead.getByRole('button', { name: /New plan/ }).click();
+  await lead.getByLabel('Plan name').fill(name);
+  for (const [index, task] of tasks.entries()) {
+    await lead.getByRole('button', { name: /Add task/ }).click();
+    const group = lead.getByRole('group', { name: 'Task ' + (index + 1) });
+    await group.getByLabel('Task title').fill(task.title);
+    await group.getByLabel('Milestone').fill(task.milestone);
+    await group.getByLabel('Owner').selectOption(task.owner);
+    await group.getByLabel('Deadline').fill(String(task.days));
+    if (index) await group.getByLabel('Dependencies').selectOption({ label: tasks[0].title });
+  }
+  await lead.getByRole('button', { name: 'Save plan' }).click();
+  await lead.getByText('Saved.', { exact: true }).waitFor();
   const plan = (await (await get(lead)).json()).plans.find(item => item.name === name);
   assert.ok(plan);
   const create = async customer => {
-    const { result } = await cli(lead, { action: 'launch', name: run + ' ' + customer, customer, plan: plan.id });
+    await lead.goto(origin);
+    await lead.getByRole('button', { name: /Launch project/ }).click();
+    await lead.getByLabel('Project name').fill(run + ' ' + customer);
+    await lead.locator('input[name=customer]').fill(customer);
+    await lead.locator('select[name=plan]').selectOption(plan.id);
+    await lead.getByRole('button', { name: 'Launch project', exact: true }).click();
+    await lead.getByRole('button', { name: 'Invite contact' }).waitFor();
+    const result = new URL(lead.url()).searchParams.get('project');
+    assert.ok(result);
     return (await get(lead, '/projects/' + result)).json();
   };
   const cedar = await create('Cedar Tools');
@@ -112,7 +135,11 @@ try {
   step = 'go-live';
   await cli(lead, { action: 'complete', project: cedar.id, task: review.id }, 409);
   await cli(lead, { action: 'go-live', project: cedar.id }, 409);
-  await cli(lead, { action: 'invite', project: cedar.id, email: cedarEmail });
+  await lead.goto(origin + '/?project=' + cedar.id);
+  await lead.getByRole('button', { name: 'Invite contact' }).click();
+  await lead.getByLabel('Contact email').fill(cedarEmail);
+  await lead.getByRole('button', { name: 'Send invitation' }).click();
+  await lead.getByText(/Invitation (accepted|saved)/).waitFor();
   await cli(lead, { action: 'invite', project: vale.id, email: valeEmail });
   const cedarContact = await contact('Cedar Tools', cedarEmail, cedar);
   const valeContact = await contact('Vale Studio', valeEmail, vale);
@@ -138,9 +165,17 @@ try {
   checks[step] = 'passed';
 
   step = 'contact-evidence-and-comment';
-  const shared = await upload(cedarContact, cedar.id, approval.id, 'customer', 'approval.txt', 'Fictional approval evidence.');
-  await cli(cedarContact, { action: 'comment', project: cedar.id, task: approval.id, text: 'Synthetic approval submitted.' });
   await cedarContact.goto(origin + '/?project=' + cedar.id + '&task=' + approval.id);
+  await cedarContact.getByLabel(/Evidence file/).setInputFiles({
+    name: 'approval.txt', mimeType: 'text/plain', buffer: Buffer.from('Fictional approval evidence.'),
+  });
+  await cedarContact.getByRole('button', { name: 'Upload evidence' }).click();
+  await cedarContact.getByText('approval.txt', { exact: true }).waitFor();
+  const shared = (await (await get(cedarContact)).json()).projects[0].tasks[0].files[0].id;
+  await cedarContact.getByRole('textbox', { name: 'Comment', exact: true }).fill('Synthetic approval submitted.');
+  await cedarContact.getByRole('button', { name: 'Post comment' }).click();
+  await cedarContact.getByText('Synthetic approval submitted.', { exact: true }).waitFor();
+  await cedarContact.reload();
   await cedarContact.getByText('Synthetic approval submitted.', { exact: true }).waitFor();
   const file = await get(lead, `/evidence/${cedar.id}/${approval.id}/${shared}`);
   assert.equal(await file.text(), 'Fictional approval evidence.');
@@ -165,9 +200,14 @@ try {
   checks[step] = 'passed';
 
   step = 'go-live';
+  await lead.goto(origin + '/?project=' + cedar.id + '&task=' + review.id);
+  await lead.locator('button:disabled').filter({ hasText: 'Mark complete' }).waitFor();
+  await currentOwner.bringToFront();
   await currentOwner.getByRole('button', { name: 'Mark complete' }).click();
   await currentOwner.getByText('Saved.', { exact: true }).waitFor();
-  await lead.goto(origin + '/?project=' + cedar.id + '&task=' + review.id);
+  await lead.bringToFront();
+  await lead.getByRole('button', { name: 'All tasks' }).click();
+  await lead.getByRole('button', { name: /Internal readiness review/ }).click();
   await lead.getByRole('button', { name: 'Mark complete' }).click();
   await lead.getByText('Saved.', { exact: true }).waitFor();
   await lead.getByRole('button', { name: 'Mark go-live' }).click();

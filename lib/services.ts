@@ -1,4 +1,4 @@
-import { AppError, currentRecipient } from './workflow';
+import { AppError, currentRecipient, deferMail } from './workflow';
 import type { Lead, Mail, Workspace } from './workflow';
 
 export function setting(name: string) {
@@ -122,6 +122,8 @@ export async function deliver(batchSize = 20, messageId?: string) {
       });
       sent++;
     } catch {
+      // Rotate failures behind other pending recipients without changing the provider key.
+      await change(workspace => deferMail(workspace, candidate.id));
       failed++;
     }
   }

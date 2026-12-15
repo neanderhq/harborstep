@@ -22,6 +22,11 @@ export type Mail = {
 };
 export type Workspace = { plans: Plan[]; projects: Project[]; invites: Invite[]; mail: Mail[] };
 
+export function deferMail(state: Workspace, id: string) {
+  const index = state.mail.findIndex(item => item.id === id && !item.sent);
+  if (index >= 0) state.mail.push(...state.mail.splice(index, 1));
+}
+
 export class AppError extends Error {
   readonly status: number;
 
@@ -253,9 +258,12 @@ export function apply(state: Workspace, actor: Actor, input: Record<string, unkn
   }
   const task = taskFor(project, actor, field(input.task, 'a task'));
   if (action === 'comment') {
+    const visibility = actor.lead ? input.visibility ?? 'lead' : 'customer';
+    if (visibility !== 'lead' && visibility !== 'customer') throw new AppError(400, 'Choose a comment audience.');
+    if (visibility === 'customer' && task.owner !== 'customer') throw new AppError(409, 'This task is internal.');
     task.comments.push({
       id: id(), author: actor.name, text: field(input.text, 'a comment', 3000), at: now.toISOString(),
-      visibility: task.owner,
+      visibility,
     });
     return;
   }

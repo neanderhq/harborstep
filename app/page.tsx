@@ -248,13 +248,18 @@ function TaskDetail({ project, task, data, run, upload, pending }: {
       <div className="detail-section">
         <h3>Comments</h3>
         {task.comments.length ? <ul className="comments">{task.comments.map(comment => <li key={comment.id}>
-          <strong>{comment.author}</strong> <small>{displayDate(comment.at)}</small><p>{comment.text}</p>
+          <strong>{comment.author}</strong> <small>{displayDate(comment.at)} · {comment.visibility === 'lead' ? 'Internal only' : 'Shared with assigned contact'}</small><p>{comment.text}</p>
         </li>)}</ul> : <p className="muted">No comments yet.</p>}
         <form className="comment-form" onSubmit={async event => {
           event.preventDefault();
           const target = event.currentTarget;
-          if (await run({ ...action('comment'), text: new FormData(target).get('text') })) target.reset();
+          const form = new FormData(target);
+          if (await run({ ...action('comment'), text: form.get('text'), visibility: form.get('visibility') })) target.reset();
         }}>
+          {data.actor.lead && <label>Comment audience<select name="visibility">
+            <option value="lead">Internal only</option>
+            {task.owner === 'customer' && <option value="customer">Share with assigned contact</option>}
+          </select></label>}
           <label>Comment<textarea name="text" maxLength={3000} required rows={2} /></label>
           <div><button disabled={pending}>Post comment</button></div>
         </form>
@@ -352,6 +357,27 @@ export default function Home() {
     });
     return () => { active = false; window.removeEventListener('popstate', sync); };
   }, []);
+
+  useEffect(() => {
+    if (session !== 'in' || pending) return;
+    let sequence = 0;
+    async function refresh() {
+      const current = ++sequence;
+      try {
+        const result = await request<Data>();
+        if (current === sequence) setData(result);
+      } catch (failure) {
+        if (current !== sequence) return;
+        if (message(failure) === 'signed-out') {
+          setData(null);
+          setSession('out');
+        } else setError(message(failure));
+      }
+    }
+    void refresh();
+    window.addEventListener('focus', refresh);
+    return () => { sequence++; window.removeEventListener('focus', refresh); };
+  }, [session, view, pending]);
 
   function navigate(next: View) {
     const query = new URLSearchParams();

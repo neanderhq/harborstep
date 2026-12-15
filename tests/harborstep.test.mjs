@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { apply, evidenceFor, queueReminders, currentRecipient, snapshot } from '../lib/workflow.ts';
+import { apply, deferMail, evidenceFor, queueReminders, currentRecipient, snapshot } from '../lib/workflow.ts';
 
 const lead = { email: 'lead@example.test', name: 'Pilot Lead', subject: 'lead', lead: true };
 const otherLead = { email: 'owner@example.test', name: 'Current Owner', subject: 'owner', lead: true };
@@ -152,8 +152,22 @@ test('reclassifying an internal task preserves private comments and evidence', (
   run(lead, { action: 'comment', project: project.id, task: review.id, text: 'Internal discussion' });
   review.files.push({ id: 'internal', name: 'internal.txt', visibility: 'lead', size: 8 });
   run(lead, { ...review, action: 'edit-task', project: project.id, task: review.id, owner: 'customer', assignee: cedar.email });
+  const draft = { action: 'comment', project: project.id, task: review.id, text: 'Draft before reassignment' };
+  run(lead, { ...draft, visibility: 'lead' });
+  run(lead, draft);
+  assert.equal(snapshot(state, lead, leads).projects[0].tasks[1].comments.length, 3);
   const sharedTask = snapshot(state, cedar, leads).projects[0].tasks.find(task => task.id === review.id);
   assert.deepEqual(sharedTask.comments, []);
   assert.deepEqual(sharedTask.files, []);
+  run(lead, { ...draft, visibility: 'customer', text: 'Shared reply' });
+  assert.deepEqual(snapshot(state, cedar, leads).projects[0].tasks[1].comments.map(item => item.text), ['Shared reply']);
   assert.throws(() => evidenceFor(state, cedar, project.id, review.id, 'internal'), status(404));
+});
+
+test('a failed delivery batch cannot starve the next recipient', () => {
+  const state = empty();
+  state.mail = Array.from({ length: 21 }, (_, id) => ({ id: String(id) }));
+  for (const item of state.mail.slice(0, 20)) deferMail(state, item.id);
+  assert.equal(state.mail[0].id, '20');
+  assert.equal(new Set(state.mail.map(item => item.id)).size, 21);
 });
