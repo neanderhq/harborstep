@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { after, before, test } from 'node:test';
 import { chromium, expect } from '@playwright/test';
-import { apply, snapshot, taskFor, projectFor } from '../lib/workflow.ts';
+import { apply, snapshot, taskFor, projectFor, evidenceFor } from '../lib/workflow.ts';
 import { mailMessage } from '../lib/services.ts';
 import { freePort, waitReady } from '../scripts/test-server.mjs';
 
@@ -66,9 +66,12 @@ async function session(t, state, actor, { phone = false, loseLaunch = false, los
         return await route.fulfill({ status: 303, headers: { location: url.href } });
       }
       if (!actor) return await route.fulfill({ status: 401, json: {} });
-      if (request.method() === 'GET') return await route.fulfill({ json: snapshot(state, actor, leads) });
-      if (url.pathname.includes('/evidence/')) {
-        const [, projectId, taskId] = url.pathname.split('/').slice(-3);
+      if (url.pathname.startsWith('/api/workspace/evidence/')) {
+        const [projectId, taskId, fileId] = url.pathname.split('/').slice(4);
+        if (request.method() === 'GET') {
+          evidenceFor(state, actor, projectId, taskId, fileId);
+          return await route.fulfill({ body: 'yes', contentType: 'application/octet-stream' });
+        }
         const task = taskFor(projectFor(state, actor, projectId), actor, taskId);
         const id = request.headers()['x-evidence-key'] ?? 'file';
         if (!task.files.some(file => file.id === id)) task.files.push({ id, name: 'approval.txt', size: 3, visibility: 'customer' });
@@ -78,6 +81,7 @@ async function session(t, state, actor, { phone = false, loseLaunch = false, los
         }
         return await route.fulfill({ status: 201, json: { id } });
       }
+      if (request.method() === 'GET') return await route.fulfill({ json: snapshot(state, actor, leads) });
       const payload = request.postDataJSON();
       const result = apply(state, actor, payload, leads);
       if (loseAction === payload.action) {
@@ -109,7 +113,7 @@ test('launch retry opens its single committed project', async t => {
   await page.getByLabel('Customer', { exact: true }).fill('Cedar Tools');
   const submit = page.getByRole('button', { name: 'Launch project', exact: true });
   await submit.click();
-  await expect(page.getByRole('alert')).toBeVisible();
+  await expect(page.getByRole('main').getByRole('alert')).toBeVisible();
   assert.equal(state.projects.length, 1);
   await submit.click();
   await expect(page.getByRole('heading', { name: 'Cedar launch' })).toBeVisible();
@@ -154,6 +158,55 @@ test('stationary lead view updates evidence and dependency readiness from the co
   assert.deepEqual(await page.evaluate(() => window.__leadDocument), { focusChanges: 0, startedFocused: true });
 });
 
+test('the former contact loses the open task and its shared content after reassignment', async t => {
+  const state = workspace();
+  const project = launch(state);
+  const replacement = { ...contact, email: 'replacement@example.test', subject: 'replacement' };
+  for (const actor of [contact, replacement]) {
+    apply(state, lead, { action: 'invite', project: project.id, email: actor.email }, leads);
+    apply(state, actor, { action: 'redeem', token: state.mail.at(-1).token }, leads);
+  }
+  const task = project.tasks[0];
+  apply(state, contact, { action: 'comment', project: project.id, task: task.id, text: 'Shared approval note' }, leads);
+  task.files.push({ id: 'approval', name: 'approval.txt', size: 3, visibility: 'customer' });
+  const address = origin + '/?project=' + project.id + '&task=' + task.id;
+  const operator = await session(t, state, lead);
+  await operator.goto(address);
+  const page = await session(t, state, contact);
+  await page.goto(address);
+  await page.bringToFront();
+  const file = page.getByRole('link', { name: 'approval.txt' });
+  const note = page.getByText('Shared approval note');
+  const title = page.getByRole('heading', { name: task.title, exact: true });
+  await expect(title).toBeVisible();
+  await expect(file).toBeVisible();
+  await expect(note).toBeVisible();
+  const path = await file.getAttribute('href');
+  const downloadStatus = () => page.evaluate(async href => (await fetch(href)).status, path);
+  assert.equal(await downloadStatus(), 200);
+  await page.evaluate(() => {
+    window.__contactDocument = { focusChanges: 0, startedFocused: document.hasFocus() };
+    for (const event of ['focus', 'blur', 'popstate']) {
+      window.addEventListener(event, () => { window.__contactDocument.focusChanges++; });
+    }
+  });
+  const payload = { ...task, action: 'edit-task', project: project.id, task: task.id, assignee: replacement.email };
+  const updated = await operator.evaluate(async body => {
+    const response = await fetch('/api/workspace', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    return response.status;
+  }, payload);
+  assert.equal(updated, 200);
+  await expect(page.getByText('This task is unavailable.')).toBeVisible({ timeout: 8_000 });
+  await expect(title).toHaveCount(0);
+  await expect(file).toHaveCount(0);
+  await expect(note).toHaveCount(0);
+  assert.equal(await downloadStatus(), 404);
+  await expect(page).toHaveURL(address);
+  assert.deepEqual(await page.evaluate(() => window.__contactDocument), { focusChanges: 0, startedFocused: true });
+});
+
 test('a 120-character milestone wraps at phone width without document overflow', async t => {
   const state = workspace();
   const project = launch(state);
@@ -192,18 +245,21 @@ test('invitation failure offers safe recovery and account switching keeps the in
   const expired = state.mail[0].token;
   const expiredPage = await session(t, state, contact);
   await expiredPage.goto(origin + '/?invite=' + expired);
+  const expiredAlert = expiredPage.getByRole('region', { name: 'Project invitation' }).getByRole('alert');
   await expiredPage.getByRole('button', { name: 'Accept invitation' }).click();
-  await expect(expiredPage.getByRole('alert')).toContainText(/ask your project lead for a new link/i);
+  await expect(expiredAlert).toContainText(/ask your project lead for a new link/i);
   await expect(expiredPage.getByRole('button', { name: 'Accept invitation' })).toHaveCount(0);
   await expect(expiredPage.getByRole('button', { name: 'Switch account' })).toHaveCount(0);
-  assert.ok(!(await expiredPage.getByRole('alert').innerText()).includes(expired));
+  await expect(expiredAlert).not.toContainText(expired);
 
   apply(state, lead, { action: 'invite', project: project.id, email: contact.email }, leads);
   const invite = state.mail.at(-1).token;
   const wrong = await session(t, state, { ...contact, email: 'wrong@example.test' });
   await wrong.goto(origin + '/?invite=' + invite);
   await wrong.getByRole('button', { name: 'Accept invitation' }).click();
-  await expect(wrong.getByRole('alert')).toContainText('switch accounts');
+  const accountAlert = wrong.getByRole('region', { name: 'Project invitation' }).getByRole('alert');
+  await expect(accountAlert).toContainText('switch accounts');
+  await expect(accountAlert).not.toContainText(invite);
   assert.ok(!(await wrong.locator('main').innerText()).includes(contact.email));
   await wrong.getByRole('button', { name: 'Switch account' }).click();
   await expect(wrong.getByText('Continue as ' + contact.email, { exact: false })).toBeVisible();
@@ -221,8 +277,10 @@ test('a lead can transfer an expired invite’s task from the replacement invita
   await page.getByRole('button', { name: 'Invite contact' }).click();
   await page.getByLabel('Contact email').fill(contact.email);
   await page.getByRole('checkbox', { name: /transfer unfinished tasks/ }).check();
-  await page.getByRole('button', { name: 'Send invitation' }).click();
+  await page.getByRole('form', { name: 'Invite a customer contact' })
+    .getByRole('button', { name: 'Send invitation', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Invite a customer contact' })).toHaveCount(0);
+  assert.equal(project.tasks[0].assignee, contact.email);
   const customer = await session(t, state, contact);
   await customer.goto(origin + '/?invite=' + state.mail.at(-1).token);
   await customer.getByRole('button', { name: 'Accept invitation' }).click();
@@ -240,7 +298,9 @@ test('a lead can resend an invitation after the delivery window ends', async t =
   await expect(page.getByText('Delivery could not be confirmed for ' + contact.email + '.', { exact: false })).toBeVisible();
   await page.getByRole('button', { name: 'Resend invitation' }).click();
   await expect(page.getByLabel('Contact email')).toHaveValue(contact.email);
-  await page.getByRole('button', { name: 'Send invitation' }).click();
+  await page.getByRole('form', { name: 'Invite a customer contact' })
+    .getByRole('button', { name: 'Send invitation', exact: true }).click();
+  await expect(page.getByRole('form', { name: 'Invite a customer contact' })).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Resend invitation' })).toHaveCount(0);
   assert.equal(state.mail.length, 1);
   assert.notEqual(state.mail[0].token, original);
@@ -251,12 +311,12 @@ test('failed sign-in feedback and retry links survive with or without a workspac
     for (const destination of ['invite=private_link', 'project=project&task=task']) {
       const page = await session(t, workspace(), actor);
       await page.goto(origin + '/?signin=failed&' + destination);
-      await expect(page.getByRole('alert')).toContainText('Sign-in could not finish');
+      await expect(page.getByRole('main').getByRole('alert')).toContainText('Sign-in could not finish');
       const action = page.getByRole('link', { name: actor ? 'Retry sign-in' : 'Sign in to Harborstep' });
       assert.equal(await action.getAttribute('href'), '/api/workspace/auth/login?' + destination + (actor ? '' : '&switch=1'));
       await action.click();
       await expect(page).toHaveURL(origin + '/?' + destination);
-      await expect(page.getByRole('alert')).toHaveCount(0);
+      await expect(page.getByRole('main').getByRole('alert')).toHaveCount(0);
     }
   }
 });
@@ -305,6 +365,10 @@ for (const phone of [false, true]) {
     await page.keyboard.press('Enter');
     await expect(page.getByRole('button', { name: /Customer approval.*Complete/ })).toBeVisible();
     assert.ok(project.tasks[0].completedAt);
+    await expect(title).toBeFocused();
+    assert.ok(await title.evaluate(node => node.matches(':focus-visible')));
+    await page.keyboard.press('Tab');
+    await expect(page.getByLabel(/Evidence file/)).toBeFocused();
   });
 
   test(`keyboard opens and saves an existing plan at ${phone ? 'phone' : 'desktop'} width`, async t => {
@@ -323,8 +387,33 @@ for (const phone of [false, true]) {
     await page.keyboard.press('Enter');
     await expect(page.getByText('Saved.', { exact: true })).toBeVisible();
     assert.equal(state.plans[0].name, 'Updated pilot');
+    const plans = page.getByRole('heading', { name: 'Plans', exact: true });
+    await expect(plans).toBeFocused();
+    assert.ok(await plans.evaluate(node => node.matches(':focus-visible')));
+    await page.keyboard.press('Tab');
+    await expect(page.getByRole('button', { name: '＋ New plan', exact: true })).toBeFocused();
   });
 }
+
+test('keyboard go-live moves focus to the project title at phone width', async t => {
+  const state = workspace();
+  const project = launch(state);
+  for (const task of project.tasks) {
+    apply(state, lead, { action: 'complete', project: project.id, task: task.id }, leads);
+  }
+  const page = await session(t, state, lead, { phone: true });
+  await page.goto(origin + '/?project=' + project.id);
+  const submit = page.getByRole('button', { name: 'Mark go-live', exact: true });
+  await submit.focus();
+  await page.keyboard.press('Enter');
+  await expect(submit).toHaveCount(0);
+  assert.ok(project.liveAt);
+  const title = page.getByRole('heading', { name: project.name, exact: true, level: 1 });
+  await expect(title).toBeFocused();
+  assert.ok(await title.evaluate(node => node.matches(':focus-visible')));
+  await page.keyboard.press('Tab');
+  await expect(page.getByRole('button', { name: 'Invite contact' })).toBeFocused();
+});
 
 test('a 120-character task title wraps in the phone detail view', async t => {
   const state = workspace();
@@ -334,7 +423,8 @@ test('a 120-character task title wraps in the phone detail view', async t => {
   const page = await session(t, state, lead, { phone: true });
   await page.goto(origin + '/?project=' + project.id);
   await page.getByRole('button', { name: new RegExp(title) }).click();
-  const heading = page.getByRole('heading', { name: title, exact: true });
+  const heading = page.getByRole('region', { name: title, exact: true })
+    .getByRole('heading', { name: title, exact: true, level: 2 });
   await expect(heading).toBeVisible();
   assert.ok(await heading.evaluate(node => node.clientHeight > parseFloat(getComputedStyle(node).lineHeight) &&
     node.scrollWidth <= node.clientWidth && document.documentElement.scrollWidth === innerWidth));
@@ -351,7 +441,7 @@ test('a new plan retries a lost response and confirms the single saved plan', as
   await page.getByLabel('Milestone').fill('Kickoff');
   const save = page.getByRole('button', { name: 'Save plan' });
   await save.click();
-  await expect(page.getByRole('alert')).toBeVisible();
+  await expect(page.getByRole('main').getByRole('alert')).toBeVisible();
   assert.equal(state.plans.filter(plan => plan.name === 'Retry plan').length, 1);
   await save.click();
   await expect(page.getByText('Saved.', { exact: true })).toBeVisible();
@@ -375,7 +465,7 @@ test('a contact sees both audiences before sharing and a comment retries a lost 
   await comment.fill('Please review the approval.');
   const post = page.getByRole('button', { name: 'Post comment' });
   await post.click();
-  await expect(page.getByRole('alert')).toBeVisible();
+  await expect(page.getByRole('main').getByRole('alert')).toBeVisible();
   assert.equal(task.comments.length, 1);
   await post.click();
   await expect(page.getByText('Saved.', { exact: true })).toBeVisible();
@@ -391,9 +481,10 @@ test('invitation form retries after a lost response without replacing the first 
   await page.goto(origin + '/?project=' + project.id);
   await page.getByRole('button', { name: 'Invite contact' }).click();
   await page.getByLabel('Contact email').fill(contact.email);
-  const send = page.getByRole('button', { name: 'Send invitation' });
+  const send = page.getByRole('form', { name: 'Invite a customer contact' })
+    .getByRole('button', { name: 'Send invitation', exact: true });
   await send.click();
-  await expect(page.getByRole('alert')).toBeVisible();
+  await expect(page.getByRole('main').getByRole('alert')).toBeVisible();
   const token = state.mail[0].token;
   await send.click();
   await expect(send).toHaveCount(0);
@@ -411,7 +502,7 @@ test('evidence retry keeps its upload key and confirms the saved file', async t 
   await page.getByLabel('Evidence file').setInputFiles({ name: 'approval.txt', mimeType: 'text/plain', buffer: Buffer.from('yes') });
   const upload = page.getByRole('button', { name: 'Upload evidence' });
   await upload.click();
-  await expect(page.getByRole('alert')).toBeVisible();
+  await expect(page.getByRole('main').getByRole('alert')).toBeVisible();
   await upload.click();
   await expect(page.getByText('Evidence uploaded.')).toBeVisible();
   await expect(page.getByRole('link', { name: 'approval.txt' })).toHaveCount(1);

@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import { AppError, currentRecipient, date, deferMail, digest, id, mailCutoff, pendingMail, projectFor, taskFor } from './workflow.ts';
 import type { Actor, Lead, Mail, Owner, Workspace } from './workflow.ts';
 
+const integrationTimeout = 12_000;
+
 export function setting(name: string) {
   const value = process.env[name];
   if (!value) throw new AppError(503, 'Harborstep setup is incomplete.');
@@ -16,7 +18,7 @@ export function origin() {
 }
 
 export function integration<T>(url: string | URL, options: RequestInit = {}) {
-  return fetch(url, { ...options, cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(12_000) })
+  return fetch(url, { ...options, cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(integrationTimeout) })
     .then(async response => {
       if (!response.ok) throw new AppError(502, 'A connected service is unavailable. Try again.');
       return await response.json() as T;
@@ -73,7 +75,6 @@ export function mailMessage(mail: Mail, projectName: string) {
   const invite = mail.kind === 'invitation';
   const heading = invite ? (mail.invitationUpdate ? `Updated onboarding invitation ${mail.invitationUpdate}` : 'Your onboarding invitation') :
     'An onboarding task needs attention';
-  // An ownership change can commit while the provider request is in flight.
   const caption = invite ? `You’ve been invited to ${projectName}.` : 'Open Harborstep to review an assigned task.';
   const label = invite ? 'Open invitation' : 'Open task';
   const detail = invite ? 'Sign in using the email address that received this invitation. The link expires after seven days. If you receive updated invitations, use the one with the highest update number.' :
@@ -99,11 +100,12 @@ export async function deliver(batchSize = 20, messageId?: string) {
   let sent = 0;
   let failed = 0;
   for (const candidate of candidates.slice(0, batchSize)) {
+    let handoffKey: string | undefined;
     try {
       // Persist the exact provider body before the first attempt so retries can reuse its key.
       const payload = await change((current, leads) => {
         const mail = current.mail.find(item => item.id === candidate.id && pendingMail(item, mailCutoff(new Date())));
-        if (!mail) return;
+        if (!mail || (mail.reminderHandoff && mail.reminderHandoff.expires > new Date().toISOString())) return;
         const project = current.projects.find(item => item.id === mail.project);
         if (!project) return;
         const task = project.tasks.find(item => item.id === mail.task);
@@ -124,11 +126,23 @@ export async function deliver(batchSize = 20, messageId?: string) {
       });
       if (!payload) continue;
       if (candidate.kind === 'reminder') {
-        const latest = await read();
-        const project = latest.state.projects.find(item => item.id === candidate.project);
-        const queued = latest.state.mail.find(item => item.id === candidate.id);
-        if (!queued || !pendingMail(queued, mailCutoff(new Date())) || !project ||
-          currentRecipient(project, project.tasks.find(task => task.id === candidate.task), latest.leads, new Date()) !== candidate.to) continue;
+        const key = id();
+        handoffKey = key;
+        // Claim through the same revision check as task edits, then send while reassignment is fenced.
+        const expires = await change((workspace, leads) => {
+          const time = new Date();
+          const project = workspace.projects.find(item => item.id === candidate.project);
+          const queued = workspace.mail.find(item => item.id === candidate.id);
+          if (!queued || !pendingMail(queued, mailCutoff(time)) || !project ||
+            (queued.reminderHandoff && queued.reminderHandoff.expires > time.toISOString()) ||
+            currentRecipient(project, project.tasks.find(task => task.id === candidate.task), leads, time) !== candidate.to) return;
+          const expires = new Date(time.getTime() + 60_000).toISOString();
+          queued.reminderHandoff = { key, expires };
+          return expires;
+        });
+        if (!expires) continue;
+        // Leave the full integration timeout before the lease can expire.
+        if (Date.parse(expires) - Date.now() < integrationTimeout) throw new AppError(409, 'Reminder handoff expired.');
       }
       await integration('https://api.resend.com/emails', {
         method: 'POST',
@@ -140,10 +154,11 @@ export async function deliver(batchSize = 20, messageId?: string) {
       });
       const saved = await change(workspace => {
         const row = workspace.mail.find(item => item.id === candidate.id);
-        if (!row) return false;
+        if (!row || (handoffKey && row.reminderHandoff?.key !== handoffKey)) return false;
         row.sent = new Date().toISOString();
         delete row.token;
         delete row.payload;
+        delete row.reminderHandoff;
         return true;
       });
       if (saved) sent++;
@@ -151,7 +166,12 @@ export async function deliver(batchSize = 20, messageId?: string) {
       // Rotate failures behind other pending recipients without changing the provider key.
       failed++;
       try {
-        await change(workspace => deferMail(workspace, candidate.id));
+        await change(workspace => {
+          const row = workspace.mail.find(item => item.id === candidate.id);
+          if (row?.reminderHandoff && row.reminderHandoff.key !== handoffKey) return;
+          if (row) delete row.reminderHandoff;
+          deferMail(workspace, candidate.id);
+        });
       } catch {
         // The failed message is still pending. Continue attempting the current batch.
       }

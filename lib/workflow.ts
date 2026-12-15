@@ -23,6 +23,7 @@ export type Mail = {
   id: string; kind: 'invitation' | 'reminder'; to: string; project: string; created: string;
   task?: string; token?: string; sent?: string; payload?: string; privateReminder?: true;
   invitationUpdate?: number; superseded?: true;
+  reminderHandoff?: { key: string; expires: string };
 };
 export type Workspace = { plans: StoredPlan[]; projects: Project[]; invites: Invite[]; mail: Mail[]; inviteRequests?: InviteRequest[] };
 
@@ -247,8 +248,12 @@ function invite(state: Workspace, actor: Actor, project: Project, input: Record<
   if (project.contacts[to]) throw new AppError(409, 'This contact already has project access.');
   const token = randomBytes(32).toString('base64url');
   const previous = state.invites.find(item => item.project === project.id && item.email === to);
-  const update = previous ? (previous.update ?? 0) + 1 : undefined;
-  state.invites = state.invites.filter(item => (item.project !== project.id || item.email !== to) && item.expires > timestamp);
+  const latestUpdate = state.mail.reduce((latest, item) =>
+    item.kind === 'invitation' && item.project === project.id && item.to === to ?
+      Math.max(latest, item.invitationUpdate ?? 0) : latest, previous ? previous.update ?? 0 : -1);
+  const update = latestUpdate >= 0 ? latestUpdate + 1 : undefined;
+  // Keep the latest record per recipient after expiry so replacement numbers stay monotonic.
+  state.invites = state.invites.filter(item => item.project !== project.id || item.email !== to);
   state.mail = state.mail.filter(item => {
     if (item.kind !== 'invitation' || item.project !== project.id || item.to !== to) return true;
     if (!item.sent) return false;
@@ -265,7 +270,7 @@ function invite(state: Workspace, actor: Actor, project: Project, input: Record<
     if (task.owner !== 'customer' || task.completedAt || task.assignee === to) continue;
     const stranded = input.replaceUnavailable === true && task.assignee &&
       !Object.hasOwn(project.contacts, task.assignee) && !state.invites.some(item =>
-        item.project === project.id && item.email === task.assignee && !item.redeemed);
+        item.project === project.id && item.email === task.assignee && !item.redeemed && item.expires > timestamp);
     if (!task.assignee || stranded) {
       task.assignee = to;
       task.version = (task.version ?? 0) + 1;
@@ -301,6 +306,11 @@ function editTask(state: Workspace, project: Project, task: Task, input: Record<
   }
   const type = owner(input.owner);
   const assignee = type === 'customer' && !input.assignee ? '' : email(input.assignee);
+  if ((type !== task.owner || assignee !== task.assignee) && state.mail.some(item =>
+    item.kind === 'reminder' && item.project === project.id && item.task === task.id &&
+    item.reminderHandoff && item.reminderHandoff.expires > now.toISOString())) {
+    throw new AppError(409, 'A reminder is being sent for this task. Retry the reassignment shortly.');
+  }
   const invited = assignee && state.invites.some(item =>
     item.project === project.id && item.email === assignee && !item.redeemed && item.expires > now.toISOString());
   if ((type === 'lead' && !leads.some(lead => lead.email === assignee)) ||

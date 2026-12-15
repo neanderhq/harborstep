@@ -23,7 +23,9 @@ const checks = {
   'fresh-managed-entry': 'unverified', 'plans-projects-and-overdue': 'unverified',
   'go-live': 'unverified', 'portal-privacy': 'unverified', 'scheduled-reminders': 'unverified',
   'contact-evidence-and-comment': 'unverified', 'phone-layout-smoke': 'unverified',
+  'app-invitation-email': 'unverified', 'app-reminder-email': 'unverified', 'oidc-email': 'unverified',
 };
+const emailEvidence = {};
 let step = 'fresh-managed-entry';
 let browser;
 const operator = createInterface({ input: process.stdin, output: process.stderr });
@@ -52,6 +54,17 @@ async function upload(page, project, task, visibility, name, text) {
 
 async function confirm(prompt) {
   assert.equal((await operator.question(prompt + ' Type yes to continue. ')).trim(), 'yes');
+}
+
+async function recordEmail(kind, description) {
+  const reference = (await operator.question(
+    `Enter a sanitized evidence record ID for ${description}, or press Enter to leave it unverified. ` +
+    'Use an ID containing only letters, digits, dots, underscores or hyphens. Do not enter a message, URL or address. ',
+  )).trim();
+  if (!reference) return;
+  assert.match(reference, /^[\w.-]{1,100}$/);
+  emailEvidence[kind] = reference;
+  checks[kind] = 'operator-evidence-recorded';
 }
 
 async function contact(name, address, project) {
@@ -227,6 +240,13 @@ try {
     }
   }
   checks[step] = 'passed';
+
+  step = 'app-invitation-email';
+  await recordEmail(step, 'Harborstep invitation and replacement messages reviewed using the PR email checklist');
+  step = 'app-reminder-email';
+  await recordEmail(step, 'Harborstep reminder messages reviewed using the PR email checklist');
+  step = 'oidc-email';
+  await recordEmail(step, 'every applicable managed identity email, or provider evidence that identity sends no email');
 } catch {
   checks[step] = 'failed';
   process.stderr.write(`Probe stopped during ${step}. Record the specific safe error or observation in PR evidence.\n`);
@@ -234,5 +254,5 @@ try {
 } finally {
   operator.close();
   await browser?.close();
-  console.log(JSON.stringify({ run, source, sourceEvidence, environment, origin, recordedAt: new Date().toISOString(), checks }, null, 2));
+  console.log(JSON.stringify({ run, source, sourceEvidence, environment, origin, recordedAt: new Date().toISOString(), checks, emailEvidence }, null, 2));
 }

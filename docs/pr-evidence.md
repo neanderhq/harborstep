@@ -39,3 +39,19 @@ In each environment, start with the applied migration, a registered controlled l
 | `HARBORSTEP_PROBE_CEDAR_EMAIL`, `HARBORSTEP_PROBE_VALE_EMAIL` | Controlled contact addresses |
 
 The probe opens separate browser sessions. Operators complete ordinary managed sign-in, open real delivered invitation and reminder links in the correct probe browser, and trigger or observe the managed schedule. The probe uses browser/API checks for the seeded journey, including persisted completion, attachment isolation and phone page fit. It writes synthetic run ID, declared source, origin, results and gaps as JSON. It requires a fresh store and creates run-prefixed records. Retain safe evidence with the PR. Invitation URLs, browser storage state, inbox data and credentials stay with operators. Record each skipped or interrupted journey as unverified and include a safe explanation and the next check. The probe's mail observations combine operator-confirmed inbox delivery with executable link and behavior checks.
+
+### Email checklist for each environment
+
+| Actual sender | Message kinds | Evidence to collect |
+| --- | --- | --- |
+| Harborstep through Resend | First invitation and numbered replacement | Controlled inbox capture or sanitized send payload. Verify project and recipient context, the latest link and expiry recovery. |
+| Harborstep through Resend | Due-task reminder | Controlled inbox capture or sanitized send payload. Verify the current recipient and correct task destination. |
+| Managed OIDC identity provider | Sign-in, verification or recovery where configured | Confirm the provider's configured message inventory, including any additional kinds. Retain equivalent provider-template evidence or an inbox capture for each kind. Record provider evidence for any kind that does not send email. |
+
+For each applicable message, compare the subject and recipient context and verify
+that HTML and plain text use equivalent absolute action URLs for that environment.
+Review actual email-client rendering at 375 and 640 pixels with images disabled.
+Use long, Unicode and HTML-like fictional content where the sender accepts user
+content. Record the client, width, wrapping, link label, focus and touch target.
+Keep private links and inbox contents out of the PR. The probe records sanitized
+evidence IDs supplied by the operator. A missing record stays unverified.

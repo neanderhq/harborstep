@@ -167,10 +167,14 @@ function PlanEditor({ plan, close, run, pending }: { plan?: Plan; close: () => v
 
 function Plans({ data, run, pending }: { data: Data; run: Run; pending: boolean }) {
   const [editing, setEditing] = useState<string | null>(null);
+  const title = useRef<HTMLHeadingElement>(null);
   return <>
-    <div className="page-title"><div><h1>Plans</h1><p>Build reusable milestones and task dependencies for every launch.</p></div>
+    <div className="page-title"><div><h1 ref={title} tabIndex={-1}>Plans</h1><p>Build reusable milestones and task dependencies for every launch.</p></div>
       <button className="primary" disabled={pending} onClick={() => setEditing('new')}>＋ New plan</button></div>
-    {editing !== null && <PlanEditor key={editing} plan={data.plans.find(plan => plan.id === editing)} close={() => setEditing(null)} run={run} pending={pending} />}
+    {editing !== null && <PlanEditor key={editing} plan={data.plans.find(plan => plan.id === editing)} close={() => {
+      setEditing(null);
+      title.current?.focus();
+    }} run={run} pending={pending} />}
     <section className="surface collection" aria-label="Reusable plans">
       {!data.plans.length && <Empty>No plans yet. Create a plan to set up your first launch.</Empty>}
       {data.plans.map(plan => <button className="record" key={plan.id} onClick={() => setEditing(plan.id)}>
@@ -229,7 +233,9 @@ function TaskDetail({ project, task, data, run, upload, pending }: {
       <div className="inline-actions">
         {data.actor.lead && !project.liveAt && !task.completedAt && <button onClick={() => setEditing(!editing)} aria-expanded={editing}>Edit task</button>}
         {data.actor.lead && !project.liveAt && task.completedAt && <button disabled={pending} onClick={() => void run(action('reopen'))}>Reopen</button>}
-        {!project.liveAt && !task.completedAt && <button className="primary" disabled={pending || task.blocked} onClick={() => void run(action('complete'))}>Mark complete</button>}
+        {!project.liveAt && !task.completedAt && <button className="primary" disabled={pending || task.blocked} onClick={async () => {
+          if (await run(action('complete'))) detailTitle.current?.focus();
+        }}>Mark complete</button>}
       </div>
     </div>
     <div className="detail-body">
@@ -301,29 +307,32 @@ function ProjectDetail({ project, taskId, data, run, upload, pending, open }: {
   pending: boolean; open: (project: string, task?: string) => void;
 }) {
   const [inviting, setInviting] = useState<{ key: string; email: string } | null>(null);
+  const projectTitle = useRef<HTMLHeadingElement>(null);
   const milestones = [...new Set(project.tasks.map(task => task.milestone))];
   const selected = project.tasks.find(task => task.id === taskId);
   const complete = project.tasks.filter(task => task.completedAt).length;
   return <>
     <div className="page-title"><div>
-      <div className="title-status"><h1>{project.name}</h1><Badge kind={project.liveAt ? 'good' : ''}>{project.liveAt ? 'Live' : 'In progress'}</Badge></div>
+      <div className="title-status"><h1 ref={projectTitle} tabIndex={-1}>{project.name}</h1><Badge kind={project.liveAt ? 'good' : ''}>{project.liveAt ? 'Live' : 'In progress'}</Badge></div>
       <p>{project.customer}{project.plan && ' · ' + project.plan}</p>
     </div>{data.actor.lead && <div className="inline-actions">
       <button onClick={() => setInviting(inviting ? null : { key: crypto.randomUUID(), email: '' })} aria-expanded={Boolean(inviting)}><Icon name="people" /> Invite contact</button>
       {!project.liveAt && <button className="primary" disabled={pending || complete !== project.tasks.length}
-        onClick={() => void run({ action: 'go-live', project: project.id })}>Mark go-live</button>}
+        onClick={async () => {
+          if (await run({ action: 'go-live', project: project.id })) projectTitle.current?.focus();
+        }}>Mark go-live</button>}
     </div>}</div>
     {data.actor.lead && project.failedInvitations.map(email => <p className="notice" key={email}>
       Delivery could not be confirmed for {email}.{' '}
       <button disabled={pending} onClick={() => setInviting({ key: crypto.randomUUID(), email })}>Resend invitation</button>
     </p>)}
-    {inviting && data.actor.lead && <form className="surface form-grid" key={inviting.key} onSubmit={async event => {
+    {inviting && data.actor.lead && <form className="surface form-grid" key={inviting.key} aria-labelledby="invite-form-title" onSubmit={async event => {
       event.preventDefault();
       const form = new FormData(event.currentTarget);
       if (await run({ action: 'invite', project: project.id, email: form.get('email'), inviteKey: inviting.key,
         replaceUnavailable: form.has('replaceUnavailable') })) setInviting(null);
     }}>
-      <h2 className="full">Invite a customer contact</h2>
+      <h2 className="full" id="invite-form-title">Invite a customer contact</h2>
       <label>Contact email<input name="email" type="email" required maxLength={254} defaultValue={inviting.email} /></label>
       <p className="muted">Unassigned customer tasks go to this contact. They can open only tasks assigned to them.</p>
       <label className="invite-option full"><input type="checkbox" name="replaceUnavailable" />
@@ -377,7 +386,7 @@ export default function Home() {
   const [failedInvite, setFailedInvite] = useState<{ token: string; reason: 'account' | 'unavailable' }>();
   const mobileToggle = useRef<HTMLButtonElement>(null);
   const workspaceNav = useRef<HTMLElement>(null);
-  const watchProject = Boolean(data?.actor.lead && view.project && !view.invite);
+  const watchProject = Boolean(view.project && !view.invite);
 
   useEffect(() => {
     let active = true;
@@ -582,8 +591,8 @@ export default function Home() {
         {error && <p className="notice danger" role="alert">{error}</p>}
         {signInFeedback}
         {failedSignIn && <p className="feedback"><a href={loginLink}>Retry sign-in</a></p>}
-        {view.invite ? <section className="surface invitation">
-          <h1>Project invitation</h1><p>Continue as {data.actor.email} to accept your invitation.</p>
+        {view.invite ? <section className="surface invitation" aria-labelledby="invitation-title">
+          <h1 id="invitation-title">Project invitation</h1><p>Continue as {data.actor.email} to accept your invitation.</p>
           {invitationFailure ? <p role="alert">{invitationFailure === 'account' ?
             'To accept this invitation, switch accounts and sign in with the email that received it.' :
             'This invitation is unavailable. Ask your project lead for a new link.'}</p> :
