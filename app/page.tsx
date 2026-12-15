@@ -25,7 +25,10 @@ const message = (error: unknown) => error instanceof Error ? error.message : 'Co
 
 async function request<T>(path = '', options?: RequestInit): Promise<T> {
   const response = await fetch(api + path, { cache: 'no-store', ...options });
-  if (response.status === 401 && !options?.method) throw new Error('signed-out');
+  if (response.status === 401 && !options?.method) {
+    await response.text();
+    throw new Error('signed-out');
+  }
   const result = await response.json();
   if (!response.ok) throw new Error(result.error || 'Could not finish the request. Try again.');
   return result;

@@ -15,7 +15,15 @@ try {
   assert.equal((await fetch(origin+'/api/missing')).status,404);
   browser=await chromium.launch({headless:true});const page=await browser.newPage();const errors=[];
   page.on('pageerror',e=>errors.push(e.message));
-  await page.goto(origin,{waitUntil:'networkidle'});
+  // The signed-out shell can render while Chromium still has an unread 401 body.
+  const [workspaceRequest] = await Promise.all([
+    page.waitForEvent('requestfinished', {
+      predicate: request => request.url() === origin + '/api/workspace' && request.method() === 'GET',
+      timeout: 10000,
+    }),
+    page.goto(origin,{waitUntil:'networkidle'}),
+  ]);
+  assert.equal((await workspaceRequest.response())?.status(), 401);
   assert.equal(await page.title(),project.name);await page.getByRole('heading',{name:'Customer onboarding'}).waitFor();
   const signIn=page.getByRole('link',{name:'Sign in to Harborstep'});
   await signIn.waitFor();
