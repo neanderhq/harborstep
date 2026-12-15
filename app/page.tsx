@@ -8,9 +8,11 @@ type Data = ReturnType<typeof snapshot>;
 type Project = Data['projects'][number];
 type Task = Project['tasks'][number];
 type Run = (payload: Record<string, unknown>) => Promise<boolean>;
-type View = { section: string; project: string; task: string; invite: string };
+type View = { section: string; project: string; task: string; invite: string; focusProject?: boolean };
 const api = '/api/workspace';
 const home: View = { section: 'projects', project: '', task: '', invite: '' };
+const refreshInterval = 5_000;
+const contactSnapshotLifetime = 10_000;
 
 function locationView(): View {
   const query = new URLSearchParams(window.location.search);
@@ -302,12 +304,15 @@ function TaskDetail({ project, task, data, run, upload, pending }: {
   </section>;
 }
 
-function ProjectDetail({ project, taskId, data, run, upload, pending, open }: {
+function ProjectDetail({ project, taskId, data, run, upload, pending, open, focusOnOpen }: {
   project: Project; taskId: string; data: Data; run: Run; upload: Parameters<typeof TaskDetail>[0]['upload'];
-  pending: boolean; open: (project: string, task?: string) => void;
+  pending: boolean; open: (project: string, task?: string) => void; focusOnOpen?: boolean;
 }) {
   const [inviting, setInviting] = useState<{ key: string; email: string } | null>(null);
   const projectTitle = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    if (focusOnOpen) projectTitle.current?.focus();
+  }, [focusOnOpen]);
   const milestones = [...new Set(project.tasks.map(task => task.milestone))];
   const selected = project.tasks.find(task => task.id === taskId);
   const complete = project.tasks.filter(task => task.completedAt).length;
@@ -375,6 +380,7 @@ function Overdue({ data, open }: { data: Data; open: (project: string, task: str
 
 export default function Home() {
   const [data, setData] = useState<Data | null>(null);
+  const [expiredContactSnapshot, setExpiredContactSnapshot] = useState<Data | null>(null);
   const [view, setView] = useState(home);
   const [session, setSession] = useState<'loading' | 'out' | 'in' | 'error'>('loading');
   const [status, setStatus] = useState('');
@@ -386,7 +392,26 @@ export default function Home() {
   const [failedInvite, setFailedInvite] = useState<{ token: string; reason: 'account' | 'unavailable' }>();
   const mobileToggle = useRef<HTMLButtonElement>(null);
   const workspaceNav = useRef<HTMLElement>(null);
-  const watchProject = Boolean(view.project && !view.invite);
+  const isLead = data?.actor.lead;
+  const watchWorkspace = !view.invite && (Boolean(view.project) || view.section === 'overdue' || isLead === false);
+  const contactContentExpired = isLead === false && data === expiredContactSnapshot && !view.invite;
+
+  useEffect(() => {
+    if (!data || data.actor.lead) return;
+    const expiresAt = Date.now() + contactSnapshotLifetime;
+    const expire = () => setExpiredContactSnapshot(data);
+    const expireOnReturn = () => {
+      if (Date.now() >= expiresAt) expire();
+    };
+    const timer = window.setTimeout(expire, contactSnapshotLifetime);
+    window.addEventListener('focus', expireOnReturn);
+    document.addEventListener('visibilitychange', expireOnReturn);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('focus', expireOnReturn);
+      document.removeEventListener('visibilitychange', expireOnReturn);
+    };
+  }, [data]);
 
   useEffect(() => {
     let active = true;
@@ -417,7 +442,9 @@ export default function Home() {
       if (refreshing || document.hidden) return;
       refreshing = true;
       try {
-        const result = await request<Data>('', { signal: controller.signal });
+        const result = await request<Data>('', {
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(refreshInterval)]),
+        });
         if (!controller.signal.aborted) setData(result);
       } catch (failure) {
         if (controller.signal.aborted) return;
@@ -430,7 +457,7 @@ export default function Home() {
       }
     }
     void refresh();
-    const interval = watchProject ? window.setInterval(refresh, 5000) : undefined;
+    const interval = watchWorkspace ? window.setInterval(refresh, refreshInterval) : undefined;
     window.addEventListener('focus', refresh);
     document.addEventListener('visibilitychange', refresh);
     return () => {
@@ -439,7 +466,7 @@ export default function Home() {
       window.removeEventListener('focus', refresh);
       document.removeEventListener('visibilitychange', refresh);
     };
-  }, [session, view, pending, watchProject]);
+  }, [session, view, pending, watchWorkspace]);
 
   useEffect(() => {
     if (mobile) workspaceNav.current?.focus();
@@ -488,7 +515,7 @@ export default function Home() {
       throw failure;
     }
     if (response.result && (payload.action === 'launch' || payload.action === 'redeem')) {
-      navigate({ ...home, project: response.result });
+      navigate({ ...home, project: response.result, focusProject: payload.action === 'launch' });
     }
     setStatus(response.delivery === 'accepted' ? 'Invitation accepted by the mail service.' : response.delivery === 'queued' ?
       'Invitation saved for scheduled delivery.' : response.delivery === 'expired' ?
@@ -516,7 +543,7 @@ export default function Home() {
   });
 
   function open(project: string, task = '') { navigate({ ...home, project, task }); }
-  const selected = data?.projects.find(project => project.id === view.project);
+  const selected = contactContentExpired ? undefined : data?.projects.find(project => project.id === view.project);
   const destinations = data?.actor.lead ? ['projects', 'plans', 'overdue'] : ['projects'];
   const labels: Record<string, string> = { projects: data?.actor.lead ? 'Projects' : 'Your work', plans: 'Plans', overdue: 'Overdue' };
   const query = new URLSearchParams();
@@ -598,12 +625,13 @@ export default function Home() {
             'This invitation is unavailable. Ask your project lead for a new link.'}</p> :
             <button className="primary" disabled={pending} onClick={() => void run({ action: 'redeem', token: view.invite })}>Accept invitation</button>}
           {invitationFailure !== 'unavailable' && <button disabled={pending} onClick={() => void signOut(true)}>Switch account</button>}
-        </section> : view.project ? selected ? <ProjectDetail key={selected.id} project={selected} taskId={view.task} data={data}
-          run={run} upload={upload} pending={pending} open={open} /> : <><h1>Project unavailable</h1><Empty>This project is unavailable.</Empty></> :
+        </section> : contactContentExpired ? <p className="notice" role="status">Your work is temporarily unavailable. Reconnecting…</p> :
+          view.project ? selected ? <ProjectDetail key={selected.id} project={selected} taskId={view.task} data={data}
+          run={run} upload={upload} pending={pending} open={open} focusOnOpen={view.focusProject} /> : <><h1>Project unavailable</h1><Empty>This project is unavailable.</Empty></> :
           view.section === 'plans' && data.actor.lead ? <Plans data={data} run={run} pending={pending} /> :
           view.section === 'overdue' && data.actor.lead ? <Overdue data={data} open={open} /> :
           <ProjectList data={data} run={run} pending={pending} open={open} />}
-        {!view.invite && unavailableDeepLink && <p className="feedback">
+        {!view.invite && !contactContentExpired && unavailableDeepLink && <p className="feedback">
           <button disabled={pending} onClick={() => void signOut(true)}>Switch account</button>
         </p>}
       </main>

@@ -46,7 +46,7 @@ function launch(state) {
   return state.projects[0];
 }
 
-async function session(t, state, actor, { phone = false, loseLaunch = false, loseInvite = false, loseUpload = false, loseAction } = {}) {
+async function session(t, state, actor, { phone = false, loseLaunch = false, loseInvite = false, loseUpload = false, loseAction, failSnapshot } = {}) {
   const context = await browser.newContext({
     viewport: phone ? { width: 375, height: 812 } : { width: 1440, height: 900 },
   });
@@ -81,7 +81,10 @@ async function session(t, state, actor, { phone = false, loseLaunch = false, los
         }
         return await route.fulfill({ status: 201, json: { id } });
       }
-      if (request.method() === 'GET') return await route.fulfill({ json: snapshot(state, actor, leads) });
+      if (request.method() === 'GET') {
+        if (failSnapshot?.()) return await route.fulfill({ status: 503, json: { error: 'Temporarily unavailable' } });
+        return await route.fulfill({ json: snapshot(state, actor, leads) });
+      }
       const payload = request.postDataJSON();
       const result = apply(state, actor, payload, leads);
       if (loseAction === payload.action) {
@@ -119,6 +122,33 @@ test('launch retry opens its single committed project', async t => {
   await expect(page.getByRole('heading', { name: 'Cedar launch' })).toBeVisible();
   assert.equal(state.projects.length, 1);
   assert.equal(new URL(page.url()).searchParams.get('project'), state.projects[0].id);
+});
+
+test('keyboard launch at phone width moves focus into the saved project', async t => {
+  const state = workspace();
+  const page = await session(t, state, lead, { phone: true });
+  await page.goto(origin);
+  await page.getByRole('button', { name: '＋ Launch project', exact: true }).focus();
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Tab');
+  await expect(page.getByLabel('Project name')).toBeFocused();
+  await page.keyboard.type('Cedar launch');
+  await page.keyboard.press('Tab');
+  await expect(page.getByLabel('Customer', { exact: true })).toBeFocused();
+  await page.keyboard.type('Cedar Tools');
+  await page.keyboard.press('Tab');
+  await expect(page.getByLabel('Plan', { exact: true })).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(page.getByRole('button', { name: 'Cancel', exact: true })).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(page.getByRole('button', { name: 'Launch project', exact: true })).toBeFocused();
+  await page.keyboard.press('Enter');
+  const title = page.getByRole('heading', { name: 'Cedar launch', level: 1 });
+  await expect(title).toBeFocused();
+  assert.ok(await title.evaluate(node => node.matches(':focus-visible') &&
+    document.documentElement.scrollWidth === innerWidth));
+  await page.keyboard.press('Tab');
+  await expect(page.getByRole('button', { name: 'Invite contact' })).toBeFocused();
 });
 
 test('stationary lead view updates evidence and dependency readiness from the contact session', async t => {
@@ -172,7 +202,12 @@ test('the former contact loses the open task and its shared content after reassi
   const address = origin + '/?project=' + project.id + '&task=' + task.id;
   const operator = await session(t, state, lead);
   await operator.goto(address);
-  const page = await session(t, state, contact);
+  let outage = false;
+  let failedReads = 0;
+  const page = await session(t, state, contact, { failSnapshot() {
+    if (outage) failedReads++;
+    return outage;
+  } });
   await page.goto(address);
   await page.bringToFront();
   const file = page.getByRole('link', { name: 'approval.txt' });
@@ -191,6 +226,7 @@ test('the former contact loses the open task and its shared content after reassi
     }
   });
   const payload = { ...task, action: 'edit-task', project: project.id, task: task.id, assignee: replacement.email };
+  outage = true;
   const updated = await operator.evaluate(async body => {
     const response = await fetch('/api/workspace', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
@@ -198,13 +234,53 @@ test('the former contact loses the open task and its shared content after reassi
     return response.status;
   }, payload);
   assert.equal(updated, 200);
-  await expect(page.getByText('This task is unavailable.')).toBeVisible({ timeout: 8_000 });
+  await expect(page.getByText('Your work is temporarily unavailable. Reconnecting…')).toBeVisible({ timeout: 12_000 });
   await expect(title).toHaveCount(0);
   await expect(file).toHaveCount(0);
   await expect(note).toHaveCount(0);
   assert.equal(await downloadStatus(), 404);
+  await expect.poll(() => failedReads, { timeout: 8_000 }).toBeGreaterThanOrEqual(2);
+  outage = false;
+  await expect(page.getByText('This task is unavailable.')).toBeVisible({ timeout: 8_000 });
+  await expect(title).toHaveCount(0);
+  await expect(file).toHaveCount(0);
+  await expect(note).toHaveCount(0);
   await expect(page).toHaveURL(address);
   assert.deepEqual(await page.evaluate(() => window.__contactDocument), { focusChanges: 0, startedFocused: true });
+});
+
+test('stationary Overdue view replaces the former owner after another session reassigns the task', async t => {
+  const state = workspace();
+  const project = launch(state);
+  const replacement = { ...contact, email: 'replacement@example.test', subject: 'replacement' };
+  for (const actor of [contact, replacement]) {
+    apply(state, lead, { action: 'invite', project: project.id, email: actor.email }, leads);
+    apply(state, actor, { action: 'redeem', token: state.mail.at(-1).token }, leads);
+  }
+  const [task] = project.tasks;
+  task.due = '2020-01-01';
+  const editor = await session(t, state, lead);
+  await editor.goto(origin);
+  const page = await session(t, state, lead);
+  const address = origin + '/?view=overdue';
+  await page.goto(address);
+  await page.bringToFront();
+  const row = page.getByRole('region', { name: 'Overdue tasks' }).getByRole('button', { name: new RegExp(task.title) });
+  await expect(row).toContainText(contact.email);
+  await page.evaluate(() => {
+    window.__overdueFocusChanges = 0;
+    for (const event of ['focus', 'blur']) {
+      window.addEventListener(event, () => { window.__overdueFocusChanges++; });
+    }
+  });
+  const body = { ...task, action: 'edit-task', project: project.id, task: task.id, assignee: replacement.email };
+  assert.equal(await editor.evaluate(async payload => (await fetch('/api/workspace', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+  })).status, body), 200);
+  await expect(row).toContainText(replacement.email, { timeout: 8_000 });
+  await expect(row).not.toContainText(contact.email);
+  await expect(page).toHaveURL(address);
+  assert.equal(await page.evaluate(() => window.__overdueFocusChanges), 0);
 });
 
 test('a 120-character milestone wraps at phone width without document overflow', async t => {

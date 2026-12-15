@@ -134,17 +134,29 @@ test('daily reminders are deduplicated and queued for the current owner after re
   assert.equal(currentRecipient(project, approval, leads, later), '');
 });
 
-test('a plan rejects cyclic dependencies and edits preserve launched project data', () => {
+test('a plan rejects cycles and editing it preserves both assigned launches when reopened', () => {
   const { state, run, launch } = fixture();
-  const project = launch('Vale Studio');
+  const projects = [launch('Cedar Tools'), launch('Vale Studio')];
   const plan = state.plans[0];
+  for (const [index, actor] of [cedar, vale].entries()) {
+    run(lead, { action: 'invite', project: projects[index].id, email: actor.email });
+    run(actor, { action: 'redeem', token: state.mail.at(-1).token });
+  }
+  const expected = snapshot(state, lead, leads, later).projects;
+  assert.equal(new Set(projects.flatMap(project => project.tasks.map(task => task.id))).size, 4);
+  for (const [index, project] of projects.entries()) {
+    assert.deepEqual(project.tasks.map(task => [task.milestone, task.owner, task.assignee, task.due, task.dependencies]), [
+      ['Kickoff', 'customer', [cedar, vale][index].email, '2026-10-02', []],
+      ['Launch', 'lead', lead.email, '2026-10-03', [project.tasks[0].id]],
+    ]);
+  }
   const tasks = plan.tasks.map(task => ({ ...task }));
   tasks[0].dependencies = ['review'];
   assert.throws(() => run(lead, { action: 'save-plan', id: plan.id, name: 'Cycle', tasks }), status(400));
-  run(lead, { action: 'save-plan', id: plan.id, version: 0, name: 'Pilot v2', tasks: [plan.tasks[0]] });
-  assert.equal(project.plan, 'Pilot');
-  assert.equal(project.tasks.length, 2);
-  assert.equal(launch('Cedar Tools').tasks.length, 1);
+  run(lead, { action: 'save-plan', id: plan.id, version: 0, name: 'Pilot v2',
+    tasks: [{ ...plan.tasks[0], milestone: 'Revised kickoff', days: 7, owner: 'lead' }] });
+  assert.deepEqual(snapshot(JSON.parse(JSON.stringify(state)), lead, leads, later).projects, expected);
+  assert.equal(launch('Third customer').tasks.length, 1);
 });
 
 test('synthetic pilot initialization is idempotent and preserves saved changes', () => {

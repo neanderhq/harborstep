@@ -20,12 +20,14 @@ if (!['managed-preview', 'staging-publish'].includes(environment) ||
 const run = 'Pilot ' + randomUUID().slice(0, 8);
 const api = origin + '/api/workspace';
 const checks = {
-  'fresh-managed-entry': 'unverified', 'plans-projects-and-overdue': 'unverified',
+  'fresh-managed-entry': 'unverified', 'plans-projects-and-overdue': 'unverified', 'saved-launch-isolation': 'unverified',
   'go-live': 'unverified', 'portal-privacy': 'unverified', 'scheduled-reminders': 'unverified',
   'contact-evidence-and-comment': 'unverified', 'phone-layout-smoke': 'unverified',
-  'app-invitation-email': 'unverified', 'app-reminder-email': 'unverified', 'oidc-email': 'unverified',
+  'app-first-invitation-email': 'unverified', 'app-replacement-invitation-email': 'unverified',
+  'app-reminder-email': 'unverified', 'oidc-email-inventory': 'unverified',
 };
 const emailEvidence = {};
+const emailChecklist = 'Use the PR checklist for sender, recipient context, subject, HTML/text URL parity and actual client checks at 375 and 640 pixels with images disabled.';
 let step = 'fresh-managed-entry';
 let browser;
 const operator = createInterface({ input: process.stdin, output: process.stderr });
@@ -59,7 +61,7 @@ async function confirm(prompt) {
 async function recordEmail(kind, description) {
   const reference = (await operator.question(
     `Enter a sanitized evidence record ID for ${description}, or press Enter to leave it unverified. ` +
-    'Use an ID containing only letters, digits, dots, underscores or hyphens. Do not enter a message, URL or address. ',
+    emailChecklist + ' Use an ID containing only letters, digits, dots, underscores or hyphens. ',
   )).trim();
   if (!reference) return;
   assert.match(reference, /^[\w.-]{1,100}$/);
@@ -129,11 +131,18 @@ try {
     await lead.getByLabel('Project name').fill(run + ' ' + customer);
     await lead.locator('input[name=customer]').fill(customer);
     await lead.locator('select[name=plan]').selectOption(plan.id);
+    const before = (await (await get(lead)).json()).today;
     await lead.getByRole('button', { name: 'Launch project', exact: true }).click();
     await lead.getByRole('button', { name: 'Invite contact' }).waitFor();
     const result = new URL(lead.url()).searchParams.get('project');
     assert.ok(result);
-    return (await get(lead, '/projects/' + result)).json();
+    const launched = await (await get(lead, '/projects/' + result)).json();
+    const after = (await (await get(lead)).json()).today;
+    assert.equal(launched.tasks.length, tasks.length);
+    assert.ok([before, after].includes(launched.tasks[0].due));
+    assert.deepEqual(launched.tasks.map(task => task.due), tasks.map(task =>
+      new Date(Date.parse(launched.tasks[0].due) + task.days * 86400000).toISOString().slice(0, 10)));
+    return launched;
   };
   const cedar = await create('Cedar Tools');
   const vale = await create('Vale Studio');
@@ -156,6 +165,51 @@ try {
   await cli(lead, { action: 'invite', project: vale.id, email: valeEmail });
   const cedarContact = await contact('Cedar Tools', cedarEmail, cedar);
   const valeContact = await contact('Vale Studio', valeEmail, vale);
+
+  step = 'saved-launch-isolation';
+  const readProject = async (page, project) => (await get(page, '/projects/' + project.id)).json();
+  const taskDetails = ({ id, title, milestone, owner, assignee, due, dependencies }) =>
+    ({ id, title, milestone, owner, assignee, due, dependencies });
+  const saved = [];
+  for (const [project, assignee] of [[cedar, cedarEmail], [vale, valeEmail]]) {
+    const assigned = await readProject(lead, project);
+    const expected = tasks.map((task, index) => ({
+      id: project.tasks[index].id, title: task.title, milestone: task.milestone,
+      owner: task.owner, assignee: task.owner === 'customer' ? assignee : initial.actor.email,
+      due: project.id === cedar.id && index === 0 ? past : project.tasks[index].due,
+      dependencies: index === 0 ? [] : [project.tasks[0].id],
+    }));
+    assert.equal(assigned.plan, name);
+    assert.deepEqual(assigned.tasks.map(taskDetails), expected);
+    saved.push({ project, expected });
+  }
+  assert.equal(new Set([cedar, vale].flatMap(project => project.tasks.map(task => task.id))).size, 4);
+  const revisedName = name + ' revised';
+  const revisedTasks = plan.tasks.map((task, index) => ({
+    ...task, milestone: 'Revised ' + task.milestone, days: task.days + 7,
+    owner: index === 0 ? 'lead' : 'customer', dependencies: [],
+  })).reverse();
+  await cli(lead, { action: 'save-plan', id: plan.id, version: plan.version, name: revisedName, tasks: revisedTasks });
+  const reopenedLead = await browser.newPage();
+  try {
+    await reopenedLead.goto(origin);
+    await confirm('In the fresh lead browser, sign in as the original lead to reopen both saved launches.');
+    const reopened = await (await get(reopenedLead)).json();
+    assert.equal(reopened.actor.email, initial.actor.email);
+    const revised = reopened.plans.find(item => item.id === plan.id);
+    assert.equal(revised?.name, revisedName);
+    assert.deepEqual(revised.tasks, revisedTasks);
+    for (const { project, expected } of saved) {
+      await reopenedLead.goto(origin + '/?project=' + project.id);
+      await reopenedLead.getByRole('heading', { name: project.name, exact: true }).waitFor();
+      const current = await readProject(reopenedLead, project);
+      assert.equal(current.plan, name);
+      assert.deepEqual(current.tasks.map(taskDetails), expected);
+    }
+  } finally {
+    await reopenedLead.close();
+  }
+  checks[step] = 'passed';
 
   step = 'portal-privacy';
   const internal = await upload(lead, cedar.id, approval.id, 'lead', 'internal.txt', 'Fictional lead notes.');
@@ -241,12 +295,24 @@ try {
   }
   checks[step] = 'passed';
 
-  step = 'app-invitation-email';
-  await recordEmail(step, 'Harborstep invitation and replacement messages reviewed using the PR email checklist');
+  step = 'app-first-invitation-email';
+  await recordEmail(step, 'the first Harborstep invitation');
+  step = 'app-replacement-invitation-email';
+  await recordEmail(step, 'the numbered replacement Harborstep invitation');
   step = 'app-reminder-email';
-  await recordEmail(step, 'Harborstep reminder messages reviewed using the PR email checklist');
-  step = 'oidc-email';
-  await recordEmail(step, 'every applicable managed identity email, or provider evidence that identity sends no email');
+  await recordEmail(step, 'the Harborstep due-task reminder');
+  step = 'oidc-email-inventory';
+  await recordEmail(step, 'the configured identity message inventory and evidence for any kinds that send no mail');
+  const identityKinds = (await operator.question(
+    'Enter applicable identity message kinds as comma-separated names (including any sign-in, verification or recovery email), or press Enter to skip. ',
+  )).split(',').map(kind => kind.trim()).filter(Boolean);
+  for (const kind of new Set(identityKinds)) {
+    step = 'oidc-email-inventory';
+    assert.match(kind, /^[a-z][a-z0-9-]{0,49}$/);
+    step = 'oidc-message-' + kind;
+    checks[step] = 'unverified';
+    await recordEmail(step, 'the managed identity ' + kind + ' message');
+  }
 } catch {
   checks[step] = 'failed';
   process.stderr.write(`Probe stopped during ${step}. Record the specific safe error or observation in PR evidence.\n`);

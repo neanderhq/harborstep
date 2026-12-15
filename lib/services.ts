@@ -75,7 +75,7 @@ export function mailMessage(mail: Mail, projectName: string) {
   const invite = mail.kind === 'invitation';
   const heading = invite ? (mail.invitationUpdate ? `Updated onboarding invitation ${mail.invitationUpdate}` : 'Your onboarding invitation') :
     'An onboarding task needs attention';
-  const caption = invite ? `You’ve been invited to ${projectName}.` : 'Open Harborstep to review an assigned task.';
+  const caption = invite ? `You’ve been invited to ${projectName}.` : `An assigned task in ${projectName} needs your attention.`;
   const label = invite ? 'Open invitation' : 'Open task';
   const detail = invite ? 'Sign in using the email address that received this invitation. The link expires after seven days. If you receive updated invitations, use the one with the highest update number.' :
     'Sign in with your Harborstep account to review the task.';
@@ -85,7 +85,7 @@ export function mailMessage(mail: Mail, projectName: string) {
   const htmlCaption = caption.split(/(\s+)/u).map(part =>
     (part.match(/\S{1,16}/gu) ?? [part]).map(escape).join('<wbr>')).join('');
   return {
-    subject: `Harborstep · ${heading}`,
+    subject: invite ? `Harborstep · ${heading}` : `Harborstep · Task reminder for ${projectName.replace(/\s+/gu, ' ')}`,
     text: `Harborstep\n\n${heading}\n${caption}\n\n${label}: ${url.href}\n\n${detail}`,
     html: `<!doctype html><html lang="en"><meta name="viewport" content="width=device-width,initial-scale=1"><body style="margin:0;background:#f5f5f5;color:#171717;font:16px/1.6 system-ui,sans-serif"><main style="box-sizing:border-box;max-width:560px;margin:24px auto;background:#fff;padding:24px;border:1px solid #e5e5e5;border-radius:10px"><p><strong>Harborstep</strong></p><h1 style="font-size:23px;line-height:1.3">${heading}</h1><p style="overflow-wrap:anywhere;word-break:break-word">${htmlCaption}</p><p><a style="display:inline-block;background:#171717;color:white;padding:10px 16px;border-radius:6px" href="${escape(url.href)}">${label}</a></p><p>${detail}</p></main></body></html>`,
   };
@@ -114,7 +114,7 @@ export async function deliver(batchSize = 20, messageId?: string) {
           if (currentRecipient(project, task, leads, time) !== mail.to || current.mail.some(item =>
             item.kind === 'reminder' && item.project === mail.project && item.task === mail.task &&
             item.to === mail.to && item.sent?.slice(0, 10) === date(time))) {
-            current.mail = current.mail.filter(item => item.id !== mail.id);
+            if (!mail.reminderAttemptedAt) current.mail = current.mail.filter(item => item.id !== mail.id);
             return;
           }
           mail.privateReminder = true;
@@ -137,6 +137,8 @@ export async function deliver(batchSize = 20, messageId?: string) {
             (queued.reminderHandoff && queued.reminderHandoff.expires > time.toISOString()) ||
             currentRecipient(project, project.tasks.find(task => task.id === candidate.task), leads, time) !== candidate.to) return;
           const expires = new Date(time.getTime() + 60_000).toISOString();
+          // A retry lease can expire. Unconfirmed acceptance must still fence reassignment and new provider keys.
+          queued.reminderAttemptedAt ??= time.toISOString();
           queued.reminderHandoff = { key, expires };
           return expires;
         });
@@ -159,6 +161,7 @@ export async function deliver(batchSize = 20, messageId?: string) {
         delete row.token;
         delete row.payload;
         delete row.reminderHandoff;
+        delete row.reminderAttemptedAt;
         return true;
       });
       if (saved) sent++;

@@ -54,4 +54,6 @@ Review actual email-client rendering at 375 and 640 pixels with images disabled.
 Use long, Unicode and HTML-like fictional content where the sender accepts user
 content. Record the client, width, wrapping, link label, focus and touch target.
 Keep private links and inbox contents out of the PR. The probe records sanitized
-evidence IDs supplied by the operator. A missing record stays unverified.
+evidence IDs supplied by the operator, with separate entries for the first
+invitation, numbered replacement, reminder, identity inventory, and each
+applicable identity message. A missing record stays unverified.

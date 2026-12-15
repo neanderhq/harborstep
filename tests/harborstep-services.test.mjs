@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { change, deliver, invitationDelivery, saveEvidence } from '../lib/services.ts';
 import { beginLogin, finishLogin, loginCallbackCookie, loginFailureTarget } from '../lib/identity.ts';
-import { apply, queueReminders, snapshot } from '../lib/workflow.ts';
+import { apply, projectFor, queueReminders, snapshot, taskFor } from '../lib/workflow.ts';
 
 const appOrigin = 'https://harborstep.example.test';
 const issuer = 'https://oidc.example.test';
@@ -142,7 +142,7 @@ test('invitation sender wraps long names and reminder payloads keep task details
   const fixture = mailFixture(t, state);
   assert.equal((await deliver()).sent, 2);
   for (const request of fixture.requests) {
-    const { html, text } = JSON.parse(request.body);
+    const { html, text, subject } = JSON.parse(request.body);
     assert.match(html, /overflow-wrap:anywhere/);
     if (request.key.endsWith(invitation)) {
       assert.match(html, /W{16}<wbr>W/);
@@ -152,8 +152,9 @@ test('invitation sender wraps long names and reminder payloads keep task details
       assert.match(html, /href="[^"]+invite=/);
       assert.match(html, />Open invitation<\/a>/);
     } else {
-      assert.ok(!html.replaceAll('<wbr>', '').includes(longName));
-      assert.ok(!text.includes(longName));
+      assert.ok(html.replaceAll('<wbr>', '').includes(`An assigned task in ${longName}`));
+      assert.ok(text.includes(`An assigned task in ${longName}`));
+      assert.ok(subject.endsWith(longName));
       assert.match(html, /href="[^"]+project=project&amp;task=task/);
     }
   }
@@ -181,13 +182,37 @@ test('outbound payloads match HTML and text destinations and escape project cont
     assert.ok(text.includes(label + ': ' + target.href));
     assert.ok(html.includes('href="' + target.href.replaceAll('&', '&amp;') + '">' + label + '</a>'));
     assert.ok(!html.includes('<img src=x>'));
-    if (invitation) {
-      assert.ok(text.includes(name));
-      assert.match(html.replaceAll('<wbr>', ''), /Cèdre 契約 &lt;img src=x&gt; &amp; 界/);
-    } else {
-      assert.ok(!text.includes(name));
-    }
+    assert.ok(text.includes(name));
+    assert.match(html.replaceAll('<wbr>', ''), /Cèdre 契約 &lt;img src=x&gt; &amp; 界/);
   }
+});
+
+test('reminders distinguish two projects for the same recipient while task access follows reassignment', async t => {
+  const cedar = { ...structuredClone(project), name: 'Cedar Tools' };
+  const vale = { ...structuredClone(project), id: 'vale', name: 'Vale Studio' };
+  const state = { plans: [], projects: [cedar, vale], invites: [], mail: [] };
+  queueReminders(state, [lead], new Date());
+  const fixture = mailFixture(t, state);
+  assert.equal((await deliver()).sent, 2);
+  for (const [index, item] of [cedar, vale].entries()) {
+    const { to, subject, text, html } = JSON.parse(fixture.requests[index].body);
+    const url = new URL('/?project=' + item.id + '&task=task', appOrigin);
+    assert.deepEqual(to, [former]);
+    for (const part of [subject, text, html]) {
+      assert.ok(part.includes(item.name));
+      assert.ok(!part.includes(longName));
+    }
+    assert.ok(text.includes(url.href));
+    assert.ok(html.includes(url.href.replace('&', '&amp;')));
+  }
+  await change((workspace, leads) => {
+    const task = workspace.projects[0].tasks[0];
+    apply(workspace, lead, { ...task, version: 0, action: 'edit-task', project: cedar.id, task: task.id, assignee: current }, leads);
+  });
+  const actor = { email: former, subject: 'former', lead: false };
+  const saved = fixture.workspace();
+  assert.throws(() => taskFor(projectFor(saved, actor, cedar.id), actor, 'task'), { status: 404 });
+  assert.equal(taskFor(projectFor(saved, actor, vale.id), actor, 'task').id, 'task');
 });
 
 test('reassignment waits for a claimed reminder to finish its provider handoff', async t => {
@@ -215,7 +240,7 @@ test('reassignment waits for a claimed reminder to finish its provider handoff',
     assert.equal(fixture.workspace().projects[0].tasks[0].assignee, former);
     assert.equal(fixture.accepted.size, 0);
     assert.equal((await deliver()).sent, 0);
-    assert.ok(!JSON.stringify(payload).replaceAll('<wbr>', '').includes(longName));
+    assert.ok(payload.subject.includes(longName));
   } finally {
     release.resolve();
     assert.equal((await delivery).sent, 1);
@@ -225,6 +250,87 @@ test('reassignment waits for a claimed reminder to finish its provider handoff',
   assert.equal((await deliver()).sent, 1);
   assert.equal((await deliver()).sent, 0);
   assert.deepEqual(fixture.requests.map(item => JSON.parse(item.body).to[0]), [former, current]);
+});
+
+test('a timed-out provider handoff fences reassignment until acceptance is reconciled by the same key', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-10-01T12:00:00Z') });
+  const state = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
+  queueReminders(state, [lead], new Date());
+  const lateAcceptance = Promise.withResolvers();
+  let providerAcceptance;
+  let first = true;
+  const fixture = mailFixture(t, state, {
+    send(payload) {
+      if (payload.to[0] !== former || !first) return;
+      first = false;
+      const { key, body } = fixture.requests.at(-1);
+      providerAcceptance = lateAcceptance.promise.then(() => fixture.accepted.set(key, body));
+      throw new DOMException('Local request timed out', 'TimeoutError');
+    },
+  });
+  const reassign = () => change((workspace, leads) => {
+    const task = workspace.projects[0].tasks[0];
+    apply(workspace, lead, { ...task, version: 0, action: 'edit-task', project: 'project', task: 'task', assignee: current }, leads);
+  });
+  assert.equal((await deliver()).failed, 1);
+  t.mock.timers.tick(61_000);
+  assert.equal(fixture.accepted.size, 0);
+  await assert.rejects(reassign(), { status: 409, message: /delivery is unconfirmed/ });
+  lateAcceptance.resolve();
+  await providerAcceptance;
+  assert.equal((await deliver()).sent, 1);
+  assert.deepEqual(fixture.requests[0], fixture.requests[1]);
+  await reassign();
+  for (let tick = 0; tick < 2; tick++) {
+    await change((workspace, leads) => queueReminders(workspace, leads, new Date()));
+    assert.equal((await deliver()).sent, 1 - tick);
+  }
+  assert.deepEqual([...fixture.accepted.values()].map(body => JSON.parse(body).to[0]), [former, current]);
+});
+
+test('an accepted previous-day reminder keeps its key past the queue cutoff when the sent write fails', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-10-01T12:00:00Z') });
+  const state = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
+  queueReminders(state, [lead], new Date());
+  let failSentWrite = true;
+  const fixture = mailFixture(t, state, {
+    beforeSave(next) {
+      if (failSentWrite && next.mail.some(mail => mail.sent)) {
+        failSentWrite = false;
+        return new Response(null, { status: 502 });
+      }
+    },
+  });
+  t.mock.timers.tick(23 * 3_600_000 - 60_000);
+  assert.equal((await deliver()).failed, 1);
+  assert.equal(fixture.accepted.size, 1);
+  t.mock.timers.tick(2 * 60_000);
+  for (let tick = 0; tick < 2; tick++) {
+    await change((workspace, leads) => queueReminders(workspace, leads, new Date()));
+    assert.equal((await deliver()).sent, 1 - tick);
+  }
+  assert.equal(fixture.requests.length, 2);
+  assert.deepEqual(fixture.requests[0], fixture.requests[1]);
+  assert.equal(fixture.accepted.size, 1);
+});
+
+test('an unresolved reminder past the provider retry window retains the fence without sending under a new key', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-10-01T12:00:00Z') });
+  const state = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
+  queueReminders(state, [lead], new Date());
+  const fixture = mailFixture(t, state, {
+    send() { throw new DOMException('Local request timed out', 'TimeoutError'); },
+  });
+  assert.equal((await deliver()).failed, 1);
+  t.mock.timers.tick(8 * 24 * 3_600_000);
+  await change((workspace, leads) => queueReminders(workspace, leads, new Date()));
+  assert.equal((await deliver()).sent, 0);
+  assert.equal(fixture.requests.length, 1);
+  assert.equal(fixture.workspace().mail.length, 1);
+  await assert.rejects(change((workspace, leads) => {
+    const task = workspace.projects[0].tasks[0];
+    apply(workspace, lead, { ...task, version: 0, action: 'edit-task', project: 'project', task: 'task', assignee: current }, leads);
+  }), { status: 409, message: /delivery is unconfirmed/ });
 });
 
 test('a queued reminder retries across midnight without sending the next daily reminder early', async t => {

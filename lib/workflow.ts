@@ -24,6 +24,7 @@ export type Mail = {
   task?: string; token?: string; sent?: string; payload?: string; privateReminder?: true;
   invitationUpdate?: number; superseded?: true;
   reminderHandoff?: { key: string; expires: string };
+  reminderAttemptedAt?: string;
 };
 export type Workspace = { plans: StoredPlan[]; projects: Project[]; invites: Invite[]; mail: Mail[]; inviteRequests?: InviteRequest[] };
 
@@ -48,7 +49,8 @@ const addDays = (now: Date, days: number) => new Date(now.getTime() + day * days
 // Leave time for a retry to finish inside the provider's 24-hour idempotency window.
 export const mailCutoff = (now: Date) => new Date(now.getTime() - 23 * 3_600_000).toISOString();
 export const pendingMail = (mail: Mail, cutoff: string) =>
-  !mail.sent && mail.created >= cutoff && (mail.kind !== 'reminder' || !mail.payload || mail.privateReminder === true);
+  !mail.sent && (mail.reminderAttemptedAt ?? mail.created) >= cutoff &&
+  (mail.kind !== 'reminder' || !mail.payload || mail.privateReminder === true);
 const missing = () => new AppError(404, 'This item is unavailable.');
 export const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 
@@ -246,6 +248,13 @@ function invite(state: Workspace, actor: Actor, project: Project, input: Record<
     return existing.message;
   }
   if (project.contacts[to]) throw new AppError(409, 'This contact already has project access.');
+  const transferable = project.tasks.filter(task => {
+    if (task.owner !== 'customer' || task.completedAt || task.assignee === to) return false;
+    return !task.assignee || (input.replaceUnavailable === true &&
+      !Object.hasOwn(project.contacts, task.assignee) && !state.invites.some(item =>
+        item.project === project.id && item.email === task.assignee && !item.redeemed && item.expires > timestamp));
+  });
+  for (const task of transferable) checkReminderHandoff(state, project.id, task.id, now);
   const token = randomBytes(32).toString('base64url');
   const previous = state.invites.find(item => item.project === project.id && item.email === to);
   const latestUpdate = state.mail.reduce((latest, item) =>
@@ -266,15 +275,9 @@ function invite(state: Workspace, actor: Actor, project: Project, input: Record<
   if (key) state.inviteRequests = [...requests, { key, details, project: project.id, message: messageId, expires }];
   state.mail.push({ id: messageId, kind: 'invitation', to, project: project.id, created: timestamp, token,
     invitationUpdate: update });
-  for (const task of project.tasks) {
-    if (task.owner !== 'customer' || task.completedAt || task.assignee === to) continue;
-    const stranded = input.replaceUnavailable === true && task.assignee &&
-      !Object.hasOwn(project.contacts, task.assignee) && !state.invites.some(item =>
-        item.project === project.id && item.email === task.assignee && !item.redeemed && item.expires > timestamp);
-    if (!task.assignee || stranded) {
-      task.assignee = to;
-      task.version = (task.version ?? 0) + 1;
-    }
+  for (const task of transferable) {
+    task.assignee = to;
+    task.version = (task.version ?? 0) + 1;
   }
   return messageId;
 }
@@ -296,6 +299,13 @@ export function redeem(state: Workspace, actor: Actor, token: string, now = new 
   return project.id;
 }
 
+function checkReminderHandoff(state: Workspace, project: string, task: string, now: Date) {
+  if (state.mail.some(item => item.kind === 'reminder' && !item.sent && item.project === project &&
+    item.task === task && (item.reminderAttemptedAt || (item.reminderHandoff && item.reminderHandoff.expires > now.toISOString())))) {
+    throw new AppError(409, 'A reminder is being sent or its delivery is unconfirmed. Retry the reassignment later.');
+  }
+}
+
 function editTask(state: Workspace, project: Project, task: Task, input: Record<string, unknown>, leads: Lead[], now: Date) {
   if (task.completedAt) throw new AppError(409, 'Reopen the task before editing it.');
   const version = nextVersion(task, input.version);
@@ -306,11 +316,7 @@ function editTask(state: Workspace, project: Project, task: Task, input: Record<
   }
   const type = owner(input.owner);
   const assignee = type === 'customer' && !input.assignee ? '' : email(input.assignee);
-  if ((type !== task.owner || assignee !== task.assignee) && state.mail.some(item =>
-    item.kind === 'reminder' && item.project === project.id && item.task === task.id &&
-    item.reminderHandoff && item.reminderHandoff.expires > now.toISOString())) {
-    throw new AppError(409, 'A reminder is being sent for this task. Retry the reassignment shortly.');
-  }
+  if (type !== task.owner || assignee !== task.assignee) checkReminderHandoff(state, project.id, task.id, now);
   const invited = assignee && state.invites.some(item =>
     item.project === project.id && item.email === assignee && !item.redeemed && item.expires > now.toISOString());
   if ((type === 'lead' && !leads.some(lead => lead.email === assignee)) ||
@@ -396,7 +402,8 @@ export function currentRecipient(project: Project, task: Task | undefined, leads
 
 export function queueReminders(state: Workspace, leads: Lead[], now: Date) {
   const cutoff = addDays(now, -7).toISOString();
-  state.mail = state.mail.filter(item => item.created >= cutoff || (item.kind === 'invitation' && !item.sent &&
+  state.mail = state.mail.filter(item => item.created >= cutoff || (item.sent && item.sent >= cutoff) ||
+    (item.reminderAttemptedAt && !item.sent) || (item.kind === 'invitation' && !item.sent &&
     !state.projects.some(project => project.id === item.project && Object.hasOwn(project.contacts, item.to))));
   const retryCutoff = mailCutoff(now);
   for (const item of state.mail) {
@@ -414,7 +421,8 @@ export function queueReminders(state: Workspace, leads: Lead[], now: Date) {
       const key = digest(`${today}|${project.id}|${task.id}|${to}`);
       if (existing.has(key)) continue;
       if (state.mail.some(item => item.kind === 'reminder' && item.project === project.id &&
-        item.task === task.id && item.to === to && (pendingMail(item, retryCutoff) || item.sent?.slice(0, 10) === today))) continue;
+        item.task === task.id && item.to === to && (pendingMail(item, retryCutoff) ||
+          (!item.sent && item.reminderAttemptedAt) || item.sent?.slice(0, 10) === today))) continue;
       state.mail.push({ id: key, kind: 'reminder', to, project: project.id, task: task.id, created: now.toISOString() });
     }
   }
