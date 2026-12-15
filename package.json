@@ -15,7 +15,8 @@
     "test": "node --test tests/*.test.mjs",
     "test:policy": "python3 -m unittest discover -s tests -p \"test_*.py\"",
     "verify": "pnpm check && pnpm lint && pnpm test && pnpm test:policy && pnpm build",
-    "test:production": "node scripts/verify-production.mjs"
+    "test:production": "node scripts/verify-production.mjs",
+    "probe:staging": "node scripts/staging-probe.mjs"
   },
   "dependencies": {
     "next": "16.4.6",

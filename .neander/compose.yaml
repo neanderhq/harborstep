@@ -15,7 +15,17 @@ x-neander:
     service: web
     port: 8080
     root_probe: /
-  environment: []
+  environment:
+    - HARBORSTEP_ORIGIN
+    - DATABASE_URL
+    - HARBORSTEP_OIDC_ISSUER
+    - HARBORSTEP_OIDC_CLIENT_ID
+    - HARBORSTEP_OIDC_CLIENT_SECRET
+    - HARBORSTEP_SESSION_SECRET
+    - HARBORSTEP_EVIDENCE_BUCKET
+    - RESEND_API_KEY
+    - HARBORSTEP_MAIL_FROM
+    - HARBORSTEP_SCHEDULER_SECRET
   probes:
     - path: /api/health
       success_status_range: 2xx

@@ -1,7 +1,8 @@
-# Neander App Starter
+# Harborstep
 
-Private GitHub template for new Neander projects.
-The starting source is a minimal Next.js/React/TypeScript shell and health route.
+Harborstep manages customer onboarding from reusable plans to go-live. Internal leads coordinate deadlines and dependencies. Invited contacts complete assigned work and share private evidence.
+
+See [managed runtime setup](docs/managed-runtime.md) and [PR evidence](docs/pr-evidence.md).
 
 ## Development
 
@@ -13,8 +14,7 @@ pnpm dev
 ```
 
 Open http://localhost:3000. Application source is in `app/`; the display name is in
-`project.json`. No credentials or external services are needed for the shell.
-Put real local environment values in ignored `.env.local`.
+`project.json`. The signed-out page and health route run without service configuration. The managed runtime guide lists the bindings for signed-in journeys. Put real local environment values in ignored `.env.local`.
 
 ## Checks
 
@@ -62,7 +62,9 @@ acceptance; see [release procedure](docs/acceptance.md).
 
 ## Layout
 
-- `app/`: framework shell and `/api/health`.
+- `app/`: Harborstep UI and HTTP routes.
+- `lib/`: onboarding workflow, authorization and managed service adapters.
+- `db/`: explicit schema migration.
 - `.github/`: CI, CODEOWNERS and PR checklist.
 - `.neander/`: deployment recipe, Dockerfile and entrypoint.
 - `scripts/`, `tests/`: verification and repository setup tools.

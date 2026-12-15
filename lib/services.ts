@@ -1,0 +1,158 @@
+import { AppError, currentRecipient } from './workflow';
+import type { Lead, Mail, Workspace } from './workflow';
+
+export function setting(name: string) {
+  const value = process.env[name];
+  if (!value) throw new AppError(503, 'Harborstep setup is incomplete.');
+  return value;
+}
+
+export function origin() {
+  const value = setting('HARBORSTEP_ORIGIN');
+  const url = new URL(value);
+  if (url.protocol !== 'https:' || value !== url.origin) throw new AppError(503, 'Harborstep setup is incomplete.');
+  return url.origin;
+}
+
+export function integration<T>(url: string | URL, options: RequestInit = {}) {
+  return fetch(url, { ...options, cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(12_000) })
+    .then(async response => {
+      if (!response.ok) throw new AppError(502, 'A connected service is unavailable. Try again.');
+      return await response.json() as T;
+    });
+}
+
+async function sql(query: string, params: unknown[] = []) {
+  const connection = setting('DATABASE_URL');
+  const database = new URL(connection);
+  if (database.protocol !== 'postgresql:' || !database.hostname.endsWith('.neon.tech')) {
+    throw new AppError(503, 'Harborstep requires a managed Neon connection.');
+  }
+  const region = database.hostname.split('.').slice(1).join('.');
+  return integration<{ rows: Record<string, string>[] }>(`https://api.${region}/sql`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json', 'Neon-Connection-String': connection,
+      'Neon-Raw-Text-Output': 'true', 'Neon-Array-Mode': 'false',
+    },
+    body: JSON.stringify({ query, params }),
+  });
+}
+
+export async function read() {
+  const result = await sql(`SELECT revision::text, data::text,
+    COALESCE((SELECT json_agg(lead ORDER BY name) FROM harborstep_leads AS lead), '[]')::text AS leads
+    FROM harborstep_workspace WHERE id = 1`);
+  const row = result.rows[0];
+  if (!row) throw new AppError(503, 'Apply the Harborstep database migration.');
+  return { revision: row.revision, state: JSON.parse(row.data) as Workspace, leads: JSON.parse(row.leads) as Lead[] };
+}
+
+export async function change<T>(update: (state: Workspace, leads: Lead[]) => T) {
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const { state, leads, revision } = await read();
+    const value = update(state, leads);
+    const saved = await sql(
+      'UPDATE harborstep_workspace SET data = $1::jsonb, revision = revision + 1 WHERE id = 1 AND revision = $2::bigint RETURNING id::text',
+      [JSON.stringify(state), revision],
+    );
+    if (saved.rows.length) return value;
+    await new Promise(resolve => setTimeout(resolve, 15 * (attempt + 1) + Math.random() * 25));
+  }
+  throw new AppError(409, 'Another update is in progress. Please retry.');
+}
+
+export function mailMessage(mail: Mail, projectName: string, taskName?: string) {
+  const url = new URL('/', origin());
+  if (mail.token) url.searchParams.set('invite', mail.token);
+  else {
+    url.searchParams.set('project', mail.project);
+    if (mail.task) url.searchParams.set('task', mail.task);
+  }
+  const invite = mail.kind === 'invitation';
+  const heading = invite ? 'Your onboarding invitation' : 'An onboarding task needs attention';
+  const caption = invite ? `You’ve been invited to ${projectName}.` : `Your task “${taskName}” in ${projectName} is due or overdue.`;
+  const label = invite ? 'Open invitation' : 'Open task';
+  const detail = invite ? 'Sign in using the email address that received this invitation. The link expires after seven days.' :
+    'Sign in with your Harborstep account to review the task.';
+  const escape = (text: string) => text.replace(/[&<>"']/g, char => (
+    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char] ?? char
+  ));
+  return {
+    subject: `Harborstep · ${heading}`,
+    text: `Harborstep\n\n${heading}\n${caption}\n\n${label}: ${url.href}\n\n${detail}`,
+    html: `<!doctype html><html lang="en"><meta name="viewport" content="width=device-width,initial-scale=1"><body style="margin:0;background:#f5f5f5;color:#171717;font:16px/1.6 system-ui,sans-serif"><main style="box-sizing:border-box;max-width:560px;margin:24px auto;background:#fff;padding:24px;border:1px solid #e5e5e5;border-radius:10px"><p><strong>Harborstep</strong></p><h1 style="font-size:23px;line-height:1.3">${heading}</h1><p>${escape(caption)}</p><p><a style="display:inline-block;background:#171717;color:white;padding:10px 16px;border-radius:6px" href="${escape(url.href)}">${label}</a></p><p>${detail}</p></main></body></html>`,
+  };
+}
+
+export async function deliver(batchSize = 20, messageId?: string) {
+  const now = new Date();
+  const cutoff = new Date(now.getTime() - 23 * 3_600_000).toISOString();
+  const { state } = await read();
+  const candidates = state.mail.filter(item => !item.sent && item.created >= cutoff &&
+    (!messageId || item.id === messageId));
+  let sent = 0;
+  let failed = 0;
+  // Re-read each entry before sending. Stable provider idempotency keys cover overlapping jobs and retries.
+  for (const candidate of candidates.slice(0, batchSize)) {
+    try {
+      const { state: current, leads } = await read();
+      const mail = current.mail.find(item => item.id === candidate.id && !item.sent);
+      if (!mail) continue;
+      const project = current.projects.find(item => item.id === mail.project);
+      if (!project) continue;
+      const task = project.tasks.find(item => item.id === mail.task);
+      if (mail.kind === 'reminder' && currentRecipient(project, task, leads, new Date()) !== mail.to) {
+        await change(workspace => { workspace.mail = workspace.mail.filter(item => item.id !== mail.id); });
+        continue;
+      }
+      await integration('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${setting('RESEND_API_KEY')}`, 'Content-Type': 'application/json',
+          'Idempotency-Key': `harborstep-${mail.id}`,
+        },
+        body: JSON.stringify({
+          from: setting('HARBORSTEP_MAIL_FROM'), to: [mail.to], ...mailMessage(mail, project.name, task?.title),
+        }),
+      });
+      await change(workspace => {
+        const row = workspace.mail.find(item => item.id === mail.id);
+        if (row) { row.sent = new Date().toISOString(); delete row.token; }
+      });
+      sent++;
+    } catch {
+      failed++;
+    }
+  }
+  return { sent, failed, remaining: Math.max(0, candidates.length - batchSize) };
+}
+
+let storageToken: { value: string; expires: number } | undefined;
+async function storageHeaders() {
+  if (!storageToken || storageToken.expires <= Date.now()) {
+    const result = await integration<{ access_token: string; expires_in: number }>(
+      'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token',
+      { headers: { 'Metadata-Flavor': 'Google' } },
+    );
+    storageToken = { value: result.access_token, expires: Date.now() + Math.max(0, result.expires_in - 60) * 1000 };
+  }
+  return { Authorization: `Bearer ${storageToken.value}` };
+}
+
+export async function uploadObject(key: string, bytes: Uint8Array<ArrayBuffer>) {
+  const bucket = encodeURIComponent(setting('HARBORSTEP_EVIDENCE_BUCKET'));
+  const url = new URL(`https://storage.googleapis.com/upload/storage/v1/b/${bucket}/o`);
+  url.search = new URLSearchParams({ uploadType: 'media', name: key, ifGenerationMatch: '0' }).toString();
+  await integration(url, {
+    method: 'POST', headers: { ...await storageHeaders(), 'Content-Type': 'application/octet-stream' }, body: bytes,
+  });
+}
+
+export async function readObject(key: string) {
+  const bucket = encodeURIComponent(setting('HARBORSTEP_EVIDENCE_BUCKET'));
+  const response = await fetch(`https://storage.googleapis.com/storage/v1/b/${bucket}/o/${encodeURIComponent(key)}?alt=media`,
+    { headers: await storageHeaders(), cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(12_000) });
+  if (!response.ok || !response.body) throw new AppError(502, 'Evidence storage is temporarily unavailable.');
+  return response.body;
+}

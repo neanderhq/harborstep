@@ -1,0 +1,196 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { createInterface } from 'node:readline/promises';
+import { chromium } from '@playwright/test';
+
+const environment = process.env.HARBORSTEP_PROBE_ENVIRONMENT;
+const source = process.env.HARBORSTEP_PROBE_SOURCE;
+const origin = process.env.HARBORSTEP_PROBE_ORIGIN;
+const cedarEmail = process.env.HARBORSTEP_PROBE_CEDAR_EMAIL?.toLowerCase();
+const valeEmail = process.env.HARBORSTEP_PROBE_VALE_EMAIL?.toLowerCase();
+const sourceEvidence = process.env.HARBORSTEP_PROBE_SOURCE_EVIDENCE;
+if (!['managed-preview', 'staging-publish'].includes(environment) ||
+    !/^[a-f0-9]{40}$/.test(source ?? '') || !sourceEvidence || !cedarEmail || !valeEmail ||
+    cedarEmail === valeEmail || !origin?.startsWith('https://') || new URL(origin).origin !== origin ||
+    !process.stdin.isTTY) {
+  process.stderr.write('Set the probe environment, deployed source SHA and evidence reference, HTTPS origin, and two distinct controlled contact emails. Run interactively.\n');
+  process.exit(2);
+}
+
+const run = 'Pilot ' + randomUUID().slice(0, 8);
+const api = origin + '/api/workspace';
+const checks = {
+  'fresh-managed-entry': 'unverified', 'plans-projects-and-overdue': 'unverified',
+  'go-live': 'unverified', 'portal-privacy': 'unverified', 'scheduled-reminders': 'unverified',
+  'contact-evidence-and-comment': 'unverified', 'phone-layout-smoke': 'unverified',
+};
+let step = 'fresh-managed-entry';
+let browser;
+const operator = createInterface({ input: process.stdin, output: process.stderr });
+
+async function cli(page, payload, status = 200) {
+  const response = await page.request.post(api, { headers: { Origin: origin }, data: payload, maxRedirects: 0 });
+  assert.equal(response.status(), status);
+  return response.json();
+}
+
+async function get(page, path = '', status = 200) {
+  const response = await page.request.get(api + path, { maxRedirects: 0 });
+  assert.equal(response.status(), status);
+  return response;
+}
+
+async function upload(page, project, task, visibility, name, text) {
+  const response = await page.request.post(api + `/evidence/${project}/${task}`, {
+    headers: { Origin: origin, 'X-Evidence-Visibility': visibility, 'X-Evidence-Name': name },
+    data: Buffer.from(text),
+    maxRedirects: 0,
+  });
+  assert.equal(response.status(), 201);
+  return (await response.json()).id;
+}
+
+async function confirm(prompt) {
+  assert.equal((await operator.question(prompt + ' Type yes to continue. ')).trim(), 'yes');
+}
+
+async function contact(name, address, project) {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  await page.goto(origin);
+  await confirm(`In the ${name} browser, open the actual Harborstep email invitation for ${run} at ${origin}, then sign in as the designated contact. Keep the invite link and credentials in the browser.`);
+  assert.equal(new URL(page.url()).origin, origin);
+  const result = await (await get(page)).json();
+  assert.equal(result.actor.lead, false);
+  assert.equal(result.actor.email, address);
+  await page.getByRole('button', { name: 'Accept invitation' }).click({ timeout: 8000 });
+  await page.waitForURL(url => url.origin === origin && url.searchParams.get('project') === project.id);
+  await page.getByRole('heading', { name: project.name }).waitFor();
+  return page;
+}
+
+try {
+  browser = await chromium.launch({ headless: false });
+  const lead = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  const health = await lead.request.get(origin + '/api/health', { maxRedirects: 0 });
+  assert.equal(health.status(), 200);
+  assert.deepEqual(await health.json(), { status: 'ok' });
+  await get(lead, '', 401);
+  assert.equal((await lead.request.post(api + '/jobs/reminders', { maxRedirects: 0 })).status(), 401);
+  await lead.goto(origin);
+  await lead.getByRole('link', { name: 'Sign in to Harborstep' }).waitFor();
+  await confirm('In this browser, sign in through the app with the designated Lead account.');
+  const initial = await (await get(lead)).json();
+  assert.equal(initial.actor.lead, true);
+  assert.notEqual(initial.actor.email, cedarEmail);
+  assert.notEqual(initial.actor.email, valeEmail);
+  assert.equal(initial.plans.length + initial.projects.length, 0);
+  checks[step] = 'passed';
+
+  step = 'plans-projects-and-overdue';
+  const name = run + ' plan';
+  const tasks = [
+    { id: 'approve', title: 'Approve checklist', milestone: 'Kickoff', owner: 'customer', days: 0, dependencies: [] },
+    { id: 'review', title: 'Internal readiness review', milestone: 'Launch', owner: 'lead', days: 3, dependencies: ['approve'] },
+  ];
+  await cli(lead, { action: 'save-plan', name, tasks });
+  const plan = (await (await get(lead)).json()).plans.find(item => item.name === name);
+  assert.ok(plan);
+  const create = async customer => {
+    const { result } = await cli(lead, { action: 'launch', name: run + ' ' + customer, customer, plan: plan.id });
+    return (await get(lead, '/projects/' + result)).json();
+  };
+  const cedar = await create('Cedar Tools');
+  const vale = await create('Vale Studio');
+  const [approval, review] = cedar.tasks;
+  const past = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+  await cli(lead, { action: 'edit-task', project: cedar.id, task: approval.id,
+    title: approval.title, milestone: approval.milestone, dependencies: [], owner: 'customer', assignee: '', due: past });
+  await lead.goto(origin + '/?view=overdue');
+  await lead.getByRole('button', { name: /Approve checklist/ }).waitFor();
+  checks[step] = 'passed';
+
+  step = 'go-live';
+  await cli(lead, { action: 'complete', project: cedar.id, task: review.id }, 409);
+  await cli(lead, { action: 'go-live', project: cedar.id }, 409);
+  await cli(lead, { action: 'invite', project: cedar.id, email: cedarEmail });
+  await cli(lead, { action: 'invite', project: vale.id, email: valeEmail });
+  const cedarContact = await contact('Cedar Tools', cedarEmail, cedar);
+  const valeContact = await contact('Vale Studio', valeEmail, vale);
+
+  step = 'portal-privacy';
+  const internal = await upload(lead, cedar.id, approval.id, 'lead', 'internal.txt', 'Fictional lead notes.');
+  const other = await upload(lead, vale.id, vale.tasks[0].id, 'customer', 'vale.txt', 'Fictional Vale evidence.');
+  const internalPath = `/evidence/${cedar.id}/${approval.id}/${internal}`;
+  const otherPath = `/evidence/${vale.id}/${vale.tasks[0].id}/${other}`;
+  await get(cedarContact, '/projects/' + vale.id, 404);
+  await get(cedarContact, internalPath, 404);
+  await get(cedarContact, otherPath, 404);
+  await get(valeContact, internalPath, 404);
+  const sharedWithVale = await get(valeContact, otherPath);
+  assert.equal(await sharedWithVale.text(), 'Fictional Vale evidence.');
+  assert.match(sharedWithVale.headers()['content-disposition'], /^attachment;/);
+  const view = await (await get(cedarContact)).json();
+  assert.deepEqual(view.projects.map(project => project.id), [cedar.id]);
+  assert.deepEqual(view.projects[0].tasks.map(task => task.id), [approval.id]);
+  assert.equal(view.projects[0].tasks[0].files.length, 0);
+  await cedarContact.goto(origin + '/?project=' + vale.id);
+  await cedarContact.getByRole('heading', { name: 'Project unavailable' }).waitFor();
+  checks[step] = 'passed';
+
+  step = 'contact-evidence-and-comment';
+  const shared = await upload(cedarContact, cedar.id, approval.id, 'customer', 'approval.txt', 'Fictional approval evidence.');
+  await cli(cedarContact, { action: 'comment', project: cedar.id, task: approval.id, text: 'Synthetic approval submitted.' });
+  await cedarContact.goto(origin + '/?project=' + cedar.id + '&task=' + approval.id);
+  await cedarContact.getByText('Synthetic approval submitted.', { exact: true }).waitFor();
+  const file = await get(lead, `/evidence/${cedar.id}/${approval.id}/${shared}`);
+  assert.equal(await file.text(), 'Fictional approval evidence.');
+  checks[step] = 'passed';
+
+  step = 'scheduled-reminders';
+  // Transfer the overdue task away from the former owner before the managed tick.
+  const valeTransfer = await cli(lead, { action: 'invite', project: cedar.id, email: valeEmail });
+  assert.ok(['queued', 'accepted'].includes(valeTransfer.delivery));
+  // Start a separate session for Vale's Cedar invitation. Both sessions should retain their correct access.
+  const currentOwner = await contact('Vale contact for Cedar Tools', valeEmail, cedar);
+  await cli(lead, { action: 'edit-task', project: cedar.id, task: approval.id,
+    title: approval.title, milestone: approval.milestone, dependencies: [], owner: 'customer', assignee: valeEmail, due: past });
+  await get(cedarContact, `/evidence/${cedar.id}/${approval.id}/${shared}`, 404);
+  await confirm('Run the environment’s managed Scheduler job. In the Vale-for-Cedar browser, open the actual reminder for Approve checklist in ' +
+    run + ' Cedar Tools. Confirm delivery headers address the Vale account and there was no matching delivery to the former owner from this invocation.');
+  const reminder = new URL(currentOwner.url());
+  assert.equal(reminder.origin, origin);
+  assert.equal(reminder.searchParams.get('project'), cedar.id);
+  assert.equal(reminder.searchParams.get('task'), approval.id);
+  assert.equal((await (await get(currentOwner, '/projects/' + cedar.id)).json()).tasks[0].id, approval.id);
+  checks[step] = 'passed';
+
+  step = 'go-live';
+  await currentOwner.getByRole('button', { name: 'Mark complete' }).click();
+  await currentOwner.getByText('Saved.', { exact: true }).waitFor();
+  await lead.goto(origin + '/?project=' + cedar.id + '&task=' + review.id);
+  await lead.getByRole('button', { name: 'Mark complete' }).click();
+  await lead.getByText('Saved.', { exact: true }).waitFor();
+  await lead.getByRole('button', { name: 'Mark go-live' }).click();
+  await lead.getByText('Live', { exact: true }).waitFor();
+  await lead.reload();
+  await lead.getByText('Live', { exact: true }).waitFor();
+  assert.ok((await (await get(lead, '/projects/' + cedar.id)).json()).liveAt);
+  checks[step] = 'passed';
+
+  step = 'phone-layout-smoke';
+  for (const page of [lead, currentOwner]) {
+    for (const [width, height] of [[375, 812], [375, 600], [820, 900], [1280, 600]]) {
+      await page.setViewportSize({ width, height });
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    }
+  }
+  checks[step] = 'passed';
+} catch {
+  checks[step] = 'failed';
+  process.stderr.write(`Probe stopped during ${step}. Record the specific safe error or observation in PR evidence.\n`);
+  process.exitCode = 1;
+} finally {
+  operator.close();
+  await browser?.close();
+  console.log(JSON.stringify({ run, source, sourceEvidence, environment, origin, recordedAt: new Date().toISOString(), checks }, null, 2));
+}
