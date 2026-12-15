@@ -127,7 +127,7 @@ try {
   const [approval, review] = cedar.tasks;
   const past = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
   await cli(lead, { action: 'edit-task', project: cedar.id, task: approval.id,
-    title: approval.title, milestone: approval.milestone, dependencies: [], owner: 'customer', assignee: '', due: past });
+    version: approval.version, title: approval.title, milestone: approval.milestone, dependencies: [], owner: 'customer', assignee: '', due: past });
   await lead.goto(origin + '/?view=overdue');
   await lead.getByRole('button', { name: /Approve checklist/ }).waitFor();
   checks[step] = 'passed';
@@ -187,8 +187,10 @@ try {
   assert.ok(['queued', 'accepted'].includes(valeTransfer.delivery));
   // Start a separate session for Vale's Cedar invitation. Both sessions should retain their correct access.
   const currentOwner = await contact('Vale contact for Cedar Tools', valeEmail, cedar);
+  const latestApproval = (await (await get(lead, '/projects/' + cedar.id)).json()).tasks.find(task => task.id === approval.id);
   await cli(lead, { action: 'edit-task', project: cedar.id, task: approval.id,
-    title: approval.title, milestone: approval.milestone, dependencies: [], owner: 'customer', assignee: valeEmail, due: past });
+    version: latestApproval.version, title: latestApproval.title, milestone: latestApproval.milestone,
+    dependencies: latestApproval.dependencies, owner: 'customer', assignee: valeEmail, due: latestApproval.due });
   await get(cedarContact, `/evidence/${cedar.id}/${approval.id}/${shared}`, 404);
   await confirm('Run the environment’s managed Scheduler job. In the Vale-for-Cedar browser, open the actual reminder for Approve checklist in ' +
     run + ' Cedar Tools. Confirm delivery headers address the Vale account and there was no matching delivery to the former owner from this invocation.');

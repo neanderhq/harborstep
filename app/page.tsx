@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import type { Plan, PlanTask, snapshot } from '../lib/workflow';
 
@@ -23,6 +23,10 @@ function locationView(): View {
 const displayDate = (value: string) => new Intl.DateTimeFormat('en', { dateStyle: 'medium', timeZone: 'UTC' }).format(new Date(value));
 const message = (error: unknown) => error instanceof Error ? error.message : 'Could not finish the request. Try again.';
 
+class RequestError extends Error {
+  constructor(readonly status: number, detail: string) { super(detail); }
+}
+
 async function request<T>(path = '', options?: RequestInit): Promise<T> {
   const response = await fetch(api + path, { cache: 'no-store', ...options });
   if (response.status === 401 && !options?.method) {
@@ -30,7 +34,7 @@ async function request<T>(path = '', options?: RequestInit): Promise<T> {
     throw new Error('signed-out');
   }
   const result = await response.json();
-  if (!response.ok) throw new Error(result.error || 'Could not finish the request. Try again.');
+  if (!response.ok) throw new RequestError(response.status, result.error || 'Could not finish the request. Try again.');
   return result;
 }
 
@@ -64,7 +68,7 @@ function taskStatus(task: Task, today: string) {
 }
 
 function ProjectList({ data, open, run, pending }: { data: Data; open: (id: string) => void; run: Run; pending: boolean }) {
-  const [launch, setLaunch] = useState(false);
+  const [launch, setLaunch] = useState('');
   const [filter, setFilter] = useState('');
   const projects = data.projects.filter(project => (project.name + ' ' + project.customer).toLowerCase().includes(filter.toLowerCase()));
   const live = data.projects.filter(project => project.liveAt).length;
@@ -73,21 +77,21 @@ function ProjectList({ data, open, run, pending }: { data: Data; open: (id: stri
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
-    if (await run({ action: 'launch', ...Object.fromEntries(form) })) setLaunch(false);
+    if (await run({ action: 'launch', ...Object.fromEntries(form), launchKey: launch })) setLaunch('');
   }
 
   return <>
     <div className="page-title">
       <div><h1>{data.actor.lead ? 'Projects' : 'Your onboarding'}</h1>
         <p>{data.actor.lead ? 'Track customer onboarding from kickoff to go-live.' : 'Complete your assigned tasks and share evidence securely.'}</p></div>
-      {data.actor.lead && <button className="primary" disabled={pending || !data.plans.length} onClick={() => setLaunch(!launch)} aria-expanded={launch}>＋ Launch project</button>}
+      {data.actor.lead && <button className="primary" disabled={pending || !data.plans.length} onClick={() => setLaunch(launch ? '' : crypto.randomUUID())} aria-expanded={Boolean(launch)}>＋ Launch project</button>}
     </div>
     {launch && <form className="surface form-grid" onSubmit={submit}>
       <h2 className="full">Launch from a plan</h2>
       <label>Project name<input name="name" required maxLength={120} /></label>
       <label>Customer<input name="customer" required maxLength={120} /></label>
       <label>Plan<select name="plan" required>{data.plans.map(plan => <option key={plan.id} value={plan.id}>{plan.name}</option>)}</select></label>
-      <div className="form-actions"><button type="button" onClick={() => setLaunch(false)}>Cancel</button><button className="primary" disabled={pending}>Launch project</button></div>
+      <div className="form-actions"><button type="button" disabled={pending} onClick={() => setLaunch('')}>Cancel</button><button className="primary" disabled={pending}>Launch project</button></div>
     </form>}
     {data.actor.lead && <div className="stats">
       <div className="surface stat"><span><Icon name="projects" /> Active projects</span><strong>{data.projects.length - live}</strong></div>
@@ -119,6 +123,10 @@ function ProjectList({ data, open, run, pending }: { data: Data; open: (id: stri
 function PlanEditor({ plan, close, run, pending }: { plan?: Plan; close: () => void; run: Run; pending: boolean }) {
   const [name, setName] = useState(plan?.name ?? '');
   const [tasks, setTasks] = useState<PlanTask[]>(plan?.tasks ?? []);
+  const [version] = useState(plan?.version ?? 0);
+  const editorTitle = useRef<HTMLHeadingElement>(null);
+  const creationKey = useRef('');
+  useEffect(() => { editorTitle.current?.focus(); }, []);
   function update(key: string, values: Partial<PlanTask>) {
     setTasks(tasks.map(task => task.id === key ? { ...task, ...values } : task));
   }
@@ -127,9 +135,10 @@ function PlanEditor({ plan, close, run, pending }: { plan?: Plan; close: () => v
   }
   return <form className="surface form-grid" onSubmit={async event => {
     event.preventDefault();
-    if (await run({ action: 'save-plan', id: plan?.id, name, tasks })) close();
+    if (!plan) creationKey.current ||= crypto.randomUUID();
+    if (await run({ action: 'save-plan', id: plan?.id, version, name, tasks, creationKey: creationKey.current || undefined })) close();
   }}>
-    <h2 className="full">{plan ? 'Edit plan' : 'New plan'}</h2>
+    <h2 className="full" ref={editorTitle} tabIndex={-1}>{plan ? 'Edit plan' : 'New plan'}</h2>
     <label className="full">Plan name<input value={name} onChange={event => setName(event.target.value)} maxLength={120} required /></label>
     {tasks.map((task, index) => <fieldset className="task-fields full" key={task.id}>
       <legend>Task {index + 1}</legend>
@@ -176,12 +185,13 @@ function TaskEditor({ task, project, options, run, pending, close }: {
   task: Task; project: Project; options: Data['leads']; run: Run; pending: boolean; close: () => void;
 }) {
   const [owner, setOwner] = useState(task.owner);
+  const [version] = useState(task.version ?? 0);
   const addresses = new Set(project.contacts);
   if (task.owner === 'customer' && task.assignee) addresses.add(task.assignee);
   return <form className="form-grid compact" onSubmit={async event => {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
-    const success = await run({ ...Object.fromEntries(form), action: 'edit-task', project: project.id, task: task.id, dependencies: form.getAll('dependencies') });
+    const success = await run({ ...Object.fromEntries(form), action: 'edit-task', project: project.id, task: task.id, version, dependencies: form.getAll('dependencies') });
     if (success) close();
   }}>
     <label>Title<input name="title" required maxLength={120} defaultValue={task.title} /></label>
@@ -202,15 +212,20 @@ function TaskEditor({ task, project, options, run, pending, close }: {
 
 function TaskDetail({ project, task, data, run, upload, pending }: {
   project: Project; task: Task; data: Data; run: Run;
-  upload: (project: string, task: string, file: File, visibility: string) => Promise<boolean>; pending: boolean;
+  upload: (project: string, task: string, file: File, visibility: string, key: string) => Promise<boolean>; pending: boolean;
 }) {
   const [editing, setEditing] = useState(false);
+  const detailTitle = useRef<HTMLHeadingElement>(null);
+  const evidenceKey = useRef('');
+  const commentKey = useRef('');
+  useEffect(() => { detailTitle.current?.focus(); }, []);
   const status = taskStatus(task, data.today);
   const action = (name: string) => ({ action: name, project: project.id, task: task.id });
+  const contactAudience = 'Project leads and the assigned contact can see this. If the task is reassigned, the new contact can see it.';
 
   return <section className="surface task-detail" aria-label={task.title}>
     <div className="section-head">
-      <div className="title-status"><h2>{task.title}</h2><Badge kind={status.kind}>{status.label}</Badge></div>
+      <div className="title-status"><h2 tabIndex={-1} ref={detailTitle}>{task.title}</h2><Badge kind={status.kind}>{status.label}</Badge></div>
       <div className="inline-actions">
         {data.actor.lead && !project.liveAt && !task.completedAt && <button onClick={() => setEditing(!editing)} aria-expanded={editing}>Edit task</button>}
         {data.actor.lead && !project.liveAt && task.completedAt && <button disabled={pending} onClick={() => void run(action('reopen'))}>Reopen</button>}
@@ -224,21 +239,28 @@ function TaskDetail({ project, task, data, run, upload, pending }: {
       </dl>
       {task.blocked && <p className="notice">This task is waiting for a dependency to be completed.</p>}
       {data.actor.lead && task.dependencies.length > 0 && <p className="muted">Depends on {task.dependencies.map(key => project.tasks.find(item => item.id === key)?.title).join(', ')}</p>}
-      {editing && <TaskEditor task={task} project={project} options={data.leads} run={run} close={() => setEditing(false)} pending={pending} />}
+      {editing && data.actor.lead && <TaskEditor task={task} project={project} options={data.leads} run={run} close={() => setEditing(false)} pending={pending} />}
       <div className="detail-section">
         <h3>Private evidence</h3>
+        {!data.actor.lead && <p className="muted" id="evidence-audience">{contactAudience}</p>}
         {task.files.length ? <ul className="attachments">{task.files.map(file => <li key={file.id}>
           <a href={`${api}/evidence/${project.id}/${task.id}/${file.id}`}>{file.name}</a>
           {data.actor.lead && <Badge>{file.visibility === 'lead' ? 'Internal' : 'Shared with contact'}</Badge>}
         </li>)}</ul> : <p className="muted">No evidence uploaded.</p>}
-        <form className="inline-form" onSubmit={async event => {
+        <form className="inline-form" key={String(data.actor.lead)} onSubmit={async event => {
           event.preventDefault();
           const target = event.currentTarget;
           const form = new FormData(target);
           const file = form.get('file');
-          if (file instanceof File && await upload(project.id, task.id, file, String(form.get('visibility') ?? 'customer'))) target.reset();
+          if (!(file instanceof File)) return;
+          evidenceKey.current ||= crypto.randomUUID();
+          if (await upload(project.id, task.id, file, String(form.get('visibility') ?? 'customer'), evidenceKey.current)) {
+            target.reset();
+            evidenceKey.current = '';
+          }
         }}>
-          <label>Evidence file (up to 8 MB)<input type="file" name="file" required /></label>
+          <label>Evidence file (up to 8 MB)<input type="file" name="file" required
+            aria-describedby={data.actor.lead ? undefined : 'evidence-audience'} onChange={() => { evidenceKey.current = ''; }} /></label>
           {data.actor.lead && <label>Visibility<select name="visibility">
             <option value="lead">Internal only</option>{task.owner === 'customer' && <option value="customer">Share with assigned contact</option>}
           </select></label>}
@@ -247,20 +269,26 @@ function TaskDetail({ project, task, data, run, upload, pending }: {
       </div>
       <div className="detail-section">
         <h3>Comments</h3>
+        {!data.actor.lead && <p className="muted" id="comment-audience">{contactAudience}</p>}
         {task.comments.length ? <ul className="comments">{task.comments.map(comment => <li key={comment.id}>
           <strong>{comment.author}</strong> <small>{displayDate(comment.at)} · {comment.visibility === 'lead' ? 'Internal only' : 'Shared with assigned contact'}</small><p>{comment.text}</p>
         </li>)}</ul> : <p className="muted">No comments yet.</p>}
-        <form className="comment-form" onSubmit={async event => {
+        <form className="comment-form" key={String(data.actor.lead)} onSubmit={async event => {
           event.preventDefault();
           const target = event.currentTarget;
           const form = new FormData(target);
-          if (await run({ ...action('comment'), text: form.get('text'), visibility: form.get('visibility') })) target.reset();
+          commentKey.current ||= crypto.randomUUID();
+          if (await run({ ...action('comment'), text: form.get('text'), visibility: form.get('visibility'), creationKey: commentKey.current })) {
+            target.reset();
+            commentKey.current = '';
+          }
         }}>
           {data.actor.lead && <label>Comment audience<select name="visibility">
             <option value="lead">Internal only</option>
             {task.owner === 'customer' && <option value="customer">Share with assigned contact</option>}
           </select></label>}
-          <label>Comment<textarea name="text" maxLength={3000} required rows={2} /></label>
+          <label>Comment<textarea name="text" maxLength={3000} required rows={2}
+            aria-describedby={data.actor.lead ? undefined : 'comment-audience'} /></label>
           <div><button disabled={pending}>Post comment</button></div>
         </form>
       </div>
@@ -272,7 +300,7 @@ function ProjectDetail({ project, taskId, data, run, upload, pending, open }: {
   project: Project; taskId: string; data: Data; run: Run; upload: Parameters<typeof TaskDetail>[0]['upload'];
   pending: boolean; open: (project: string, task?: string) => void;
 }) {
-  const [inviting, setInviting] = useState(false);
+  const [inviting, setInviting] = useState<{ key: string; email: string } | null>(null);
   const milestones = [...new Set(project.tasks.map(task => task.milestone))];
   const selected = project.tasks.find(task => task.id === taskId);
   const complete = project.tasks.filter(task => task.completedAt).length;
@@ -281,19 +309,27 @@ function ProjectDetail({ project, taskId, data, run, upload, pending, open }: {
       <div className="title-status"><h1>{project.name}</h1><Badge kind={project.liveAt ? 'good' : ''}>{project.liveAt ? 'Live' : 'In progress'}</Badge></div>
       <p>{project.customer}{project.plan && ' · ' + project.plan}</p>
     </div>{data.actor.lead && <div className="inline-actions">
-      <button onClick={() => setInviting(!inviting)} aria-expanded={inviting}><Icon name="people" /> Invite contact</button>
+      <button onClick={() => setInviting(inviting ? null : { key: crypto.randomUUID(), email: '' })} aria-expanded={Boolean(inviting)}><Icon name="people" /> Invite contact</button>
       {!project.liveAt && <button className="primary" disabled={pending || complete !== project.tasks.length}
         onClick={() => void run({ action: 'go-live', project: project.id })}>Mark go-live</button>}
     </div>}</div>
-    {inviting && <form className="surface form-grid" onSubmit={async event => {
+    {data.actor.lead && project.failedInvitations.map(email => <p className="notice" key={email}>
+      Delivery could not be confirmed for {email}.{' '}
+      <button disabled={pending} onClick={() => setInviting({ key: crypto.randomUUID(), email })}>Resend invitation</button>
+    </p>)}
+    {inviting && data.actor.lead && <form className="surface form-grid" key={inviting.key} onSubmit={async event => {
       event.preventDefault();
       const form = new FormData(event.currentTarget);
-      if (await run({ action: 'invite', project: project.id, email: form.get('email') })) setInviting(false);
+      if (await run({ action: 'invite', project: project.id, email: form.get('email'), inviteKey: inviting.key,
+        replaceUnavailable: form.has('replaceUnavailable') })) setInviting(null);
     }}>
       <h2 className="full">Invite a customer contact</h2>
-      <label>Contact email<input name="email" type="email" required maxLength={254} /></label>
+      <label>Contact email<input name="email" type="email" required maxLength={254} defaultValue={inviting.email} /></label>
       <p className="muted">Unassigned customer tasks go to this contact. They can open only tasks assigned to them.</p>
-      <div className="form-actions full"><button type="button" onClick={() => setInviting(false)}>Cancel</button><button className="primary" disabled={pending}>Send invitation</button></div>
+      <label className="invite-option full"><input type="checkbox" name="replaceUnavailable" />
+        Also transfer unfinished tasks from contacts whose invitations are no longer active
+      </label>
+      <div className="form-actions full"><button type="button" onClick={() => setInviting(null)}>Cancel</button><button className="primary" disabled={pending}>Send invitation</button></div>
     </form>}
     {selected ? <div className="selected-task">
       <button className="breadcrumb" onClick={() => open(project.id)}><Icon name="back" /> All tasks</button>
@@ -337,10 +373,18 @@ export default function Home() {
   const [pending, setPending] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
   const [mobile, setMobile] = useState(false);
+  const [failedSignIn, setFailedSignIn] = useState(false);
+  const [failedInvite, setFailedInvite] = useState<{ token: string; reason: 'account' | 'unavailable' }>();
+  const mobileToggle = useRef<HTMLButtonElement>(null);
+  const workspaceNav = useRef<HTMLElement>(null);
+  const watchProject = Boolean(data?.actor.lead && view.project && !view.invite);
 
   useEffect(() => {
     let active = true;
-    function sync() { setView(locationView()); }
+    function sync() {
+      setView(locationView());
+      setFailedSignIn(new URLSearchParams(window.location.search).get('signin') === 'failed');
+    }
     window.addEventListener('popstate', sync);
     request<Data>().then(result => {
       if (!active) return;
@@ -350,34 +394,47 @@ export default function Home() {
     }).catch((failure: unknown) => {
       if (!active) return;
       sync();
-      const failedSignIn = new URLSearchParams(window.location.search).has('signin');
       setSession(message(failure) === 'signed-out' ? 'out' : 'error');
-      if (failedSignIn) setError('Sign-in could not finish. Reopen your invitation or try signing in again.');
-      else if (message(failure) !== 'signed-out') setError(message(failure));
+      if (message(failure) !== 'signed-out') setError(message(failure));
     });
     return () => { active = false; window.removeEventListener('popstate', sync); };
   }, []);
 
   useEffect(() => {
     if (session !== 'in' || pending) return;
-    let sequence = 0;
+    const controller = new AbortController();
+    let refreshing = false;
     async function refresh() {
-      const current = ++sequence;
+      if (refreshing || document.hidden) return;
+      refreshing = true;
       try {
-        const result = await request<Data>();
-        if (current === sequence) setData(result);
+        const result = await request<Data>('', { signal: controller.signal });
+        if (!controller.signal.aborted) setData(result);
       } catch (failure) {
-        if (current !== sequence) return;
+        if (controller.signal.aborted) return;
         if (message(failure) === 'signed-out') {
           setData(null);
           setSession('out');
-        } else setError(message(failure));
+        }
+      } finally {
+        refreshing = false;
       }
     }
     void refresh();
+    const interval = watchProject ? window.setInterval(refresh, 5000) : undefined;
     window.addEventListener('focus', refresh);
-    return () => { sequence++; window.removeEventListener('focus', refresh); };
-  }, [session, view, pending]);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      controller.abort();
+      window.clearInterval(interval);
+      window.removeEventListener('focus', refresh);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [session, view, pending, watchProject]);
+
+  useEffect(() => {
+    if (mobile) workspaceNav.current?.focus();
+  }, [mobile]);
 
   function navigate(next: View) {
     const query = new URLSearchParams();
@@ -387,6 +444,7 @@ export default function Home() {
     window.history.pushState(null, '', query.size ? '?' + query : '/');
     setView(next);
     setMobile(false);
+    setFailedSignIn(false);
     setError('');
     setStatus('');
   }
@@ -408,14 +466,25 @@ export default function Home() {
   }
 
   const run: Run = payload => update(async () => {
-    const response = await request<{ result?: string; delivery?: string }>('', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
-    });
+    let response: { result?: string; delivery?: string };
+    try {
+      response = await request('', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+      });
+    } catch (failure) {
+      if (payload.action === 'redeem' && failure instanceof RequestError && [403, 404, 410].includes(failure.status)) {
+        setFailedInvite({ token: view.invite, reason: failure.status === 403 ? 'account' : 'unavailable' });
+        return;
+      }
+      throw failure;
+    }
     if (response.result && (payload.action === 'launch' || payload.action === 'redeem')) {
       navigate({ ...home, project: response.result });
     }
     setStatus(response.delivery === 'accepted' ? 'Invitation accepted by the mail service.' : response.delivery === 'queued' ?
-      'Invitation saved for scheduled delivery.' : 'Saved.');
+      'Invitation saved for scheduled delivery.' : response.delivery === 'expired' ?
+        'Delivery could not be confirmed. Use Resend invitation to send a new link.' : response.delivery === 'superseded' ?
+        'This invitation was replaced. Ask the contact to use the latest invitation.' : 'Saved.');
     try {
       setData(await request<Data>());
     } catch {
@@ -423,10 +492,11 @@ export default function Home() {
     }
   });
 
-  const upload = (project: string, task: string, file: File, visibility: string) => update(async () => {
+  const upload = (project: string, task: string, file: File, visibility: string, key: string) => update(async () => {
     if (file.size > 8 * 1024 * 1024) throw new Error('Choose a file up to 8 MB.');
     await request(`/evidence/${project}/${task}`, {
-      method: 'POST', body: file, headers: { 'X-Evidence-Name': encodeURIComponent(file.name), 'X-Evidence-Visibility': visibility },
+      method: 'POST', body: file,
+      headers: { 'X-Evidence-Name': encodeURIComponent(file.name), 'X-Evidence-Visibility': visibility, 'X-Evidence-Key': key },
     });
     setStatus('Evidence uploaded.');
     try {
@@ -440,18 +510,34 @@ export default function Home() {
   const selected = data?.projects.find(project => project.id === view.project);
   const destinations = data?.actor.lead ? ['projects', 'plans', 'overdue'] : ['projects'];
   const labels: Record<string, string> = { projects: data?.actor.lead ? 'Projects' : 'Your work', plans: 'Plans', overdue: 'Overdue' };
+  const query = new URLSearchParams();
+  for (const key of ['invite', 'project', 'task'] as const) if (view[key]) query.set(key, view[key]);
+  const loginLink = api + '/auth/login?' + query.toString();
+  const signInFeedback = failedSignIn && <p className="notice danger" role="alert">Sign-in could not finish. Try signing in again to continue.</p>;
+  const invitationFailure = failedInvite?.token === view.invite ? failedInvite.reason : undefined;
+  const unavailableDeepLink = view.project && (!selected || (view.task && !selected.tasks.some(task => task.id === view.task)));
+
+  const signOut = (switchAccount = false) => update(async () => {
+    await request('/auth/logout', { method: 'POST' });
+    if (switchAccount) window.location.assign(loginLink + '&switch=1');
+    else window.location.assign(query.size ? '/?' + query.toString() : '/');
+  });
+
+  function closeMobileNavigation() {
+    setMobile(false);
+    mobileToggle.current?.focus();
+  }
 
   if (!data || session !== 'in') {
-    const query = new URLSearchParams();
-    for (const key of ['invite', 'project', 'task'] as const) if (view[key]) query.set(key, view[key]);
     return <main className="welcome">
       <div className="brand"><Logo /> Harborstep</div>
       <section className="surface welcome-card">
         <span className="welcome-icon"><Icon name="projects" /></span>
         <h1>Customer onboarding</h1>
         <p>Open your onboarding workspace to coordinate milestones, tasks and evidence.</p>
+        {signInFeedback}
         {error && <p className="notice danger" role="alert">{error}</p>}
-        {session === 'out' && <a className="button primary" href={api + '/auth/login?' + query.toString()}>Sign in to Harborstep</a>}
+        {(session === 'out' || failedSignIn) && <a className="button primary" href={query.size ? loginLink + '&switch=1' : loginLink}>Sign in to Harborstep</a>}
         {session === 'loading' && <p role="status">Checking your session…</p>}
         {session === 'error' && <button onClick={() => window.location.reload()}>Retry</button>}
       </section>
@@ -466,9 +552,14 @@ export default function Home() {
           <Logo /><span className="expand-icon"><Icon name="menu" /></span>
         </button> : <Logo />}
         <span className="brand-label">Harborstep</span></div>
-      <nav aria-label="Workspace">
+      <nav aria-label="Workspace" tabIndex={-1} ref={workspaceNav} onKeyDown={event => {
+        if (mobile && event.key === 'Escape') closeMobileNavigation();
+      }}>
         {destinations.map(section => <button key={section} title={labels[section]} aria-label={labels[section]}
-          aria-current={view.section === section && !view.invite ? 'page' : undefined} onClick={() => navigate({ ...home, section })}>
+          aria-current={view.section === section && !view.invite ? 'page' : undefined} onClick={() => {
+            navigate({ ...home, section });
+            if (mobile) closeMobileNavigation();
+          }}>
           <Icon name={section} /><span>{labels[section]}</span>
         </button>)}
       </nav>
@@ -476,30 +567,36 @@ export default function Home() {
     <div className="workspace">
       <header className="shell-header">
         <button className="desktop-toggle icon-button" onClick={() => setCollapsed(!collapsed)} aria-label="Toggle navigation" aria-controls="navigation" aria-expanded={!collapsed}><Icon name="menu" /></button>
-        <button className="mobile-toggle icon-button" onClick={() => setMobile(!mobile)} aria-label="Toggle navigation" aria-controls="navigation" aria-expanded={mobile}><Icon name="menu" /></button>
+        <button ref={mobileToggle} className="mobile-toggle icon-button" onClick={() => setMobile(!mobile)} aria-label="Toggle navigation" aria-controls="navigation" aria-expanded={mobile}><Icon name="menu" /></button>
         {view.project ? <><button className="breadcrumb" onClick={() => navigate(home)}><Icon name="back" />{labels.projects}</button>
           <span className="crumb-divider">/</span><span className="current-crumb">{selected?.name || 'Project'}</span></> :
           <span className="current-crumb">{view.invite ? 'Invitation' : labels[view.section] || labels.projects}</span>}
         <details className="account">
           <summary aria-label={'Account for ' + data.actor.name}><span className="avatar">{data.actor.name.slice(0, 1).toUpperCase()}</span><Icon name="arrow" /></summary>
           <div className="account-menu surface"><strong>{data.actor.name}</strong><small>{data.actor.email}</small>
-            <button disabled={pending} onClick={() => void update(async () => {
-              await request('/auth/logout', { method: 'POST' });
-              window.location.assign('/');
-            })}>Sign out</button></div>
+            <button disabled={pending} onClick={() => void signOut()}>Sign out</button></div>
         </details>
       </header>
       <main id="content" className="content" aria-busy={pending}>
         <div aria-live="polite">{pending && <p className="feedback">Saving…</p>}{status && <p className="feedback">{status}</p>}</div>
         {error && <p className="notice danger" role="alert">{error}</p>}
+        {signInFeedback}
+        {failedSignIn && <p className="feedback"><a href={loginLink}>Retry sign-in</a></p>}
         {view.invite ? <section className="surface invitation">
           <h1>Project invitation</h1><p>Continue as {data.actor.email} to accept your invitation.</p>
-          <button className="primary" disabled={pending} onClick={() => void run({ action: 'redeem', token: view.invite })}>Accept invitation</button>
+          {invitationFailure ? <p role="alert">{invitationFailure === 'account' ?
+            'To accept this invitation, switch accounts and sign in with the email that received it.' :
+            'This invitation is unavailable. Ask your project lead for a new link.'}</p> :
+            <button className="primary" disabled={pending} onClick={() => void run({ action: 'redeem', token: view.invite })}>Accept invitation</button>}
+          {invitationFailure !== 'unavailable' && <button disabled={pending} onClick={() => void signOut(true)}>Switch account</button>}
         </section> : view.project ? selected ? <ProjectDetail key={selected.id} project={selected} taskId={view.task} data={data}
           run={run} upload={upload} pending={pending} open={open} /> : <><h1>Project unavailable</h1><Empty>This project is unavailable.</Empty></> :
           view.section === 'plans' && data.actor.lead ? <Plans data={data} run={run} pending={pending} /> :
           view.section === 'overdue' && data.actor.lead ? <Overdue data={data} open={open} /> :
           <ProjectList data={data} run={run} pending={pending} open={open} />}
+        {!view.invite && unavailableDeepLink && <p className="feedback">
+          <button disabled={pending} onClick={() => void signOut(true)}>Switch account</button>
+        </p>}
       </main>
     </div>
   </div>;

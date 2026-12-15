@@ -1,5 +1,6 @@
-import { AppError, currentRecipient, deferMail } from './workflow';
-import type { Lead, Mail, Workspace } from './workflow';
+import { createHash } from 'node:crypto';
+import { AppError, currentRecipient, date, deferMail, digest, id, mailCutoff, pendingMail, projectFor, taskFor } from './workflow.ts';
+import type { Actor, Lead, Mail, Owner, Workspace } from './workflow.ts';
 
 export function setting(name: string) {
   const value = process.env[name];
@@ -62,7 +63,7 @@ export async function change<T>(update: (state: Workspace, leads: Lead[]) => T) 
   throw new AppError(409, 'Another update is in progress. Please retry.');
 }
 
-export function mailMessage(mail: Mail, projectName: string, taskName?: string) {
+export function mailMessage(mail: Mail, projectName: string) {
   const url = new URL('/', origin());
   if (mail.token) url.searchParams.set('invite', mail.token);
   else {
@@ -70,64 +71,102 @@ export function mailMessage(mail: Mail, projectName: string, taskName?: string) 
     if (mail.task) url.searchParams.set('task', mail.task);
   }
   const invite = mail.kind === 'invitation';
-  const heading = invite ? 'Your onboarding invitation' : 'An onboarding task needs attention';
-  const caption = invite ? `You’ve been invited to ${projectName}.` : `Your task “${taskName}” in ${projectName} is due or overdue.`;
+  const heading = invite ? (mail.invitationUpdate ? `Updated onboarding invitation ${mail.invitationUpdate}` : 'Your onboarding invitation') :
+    'An onboarding task needs attention';
+  // An ownership change can commit while the provider request is in flight.
+  const caption = invite ? `You’ve been invited to ${projectName}.` : 'Open Harborstep to review an assigned task.';
   const label = invite ? 'Open invitation' : 'Open task';
-  const detail = invite ? 'Sign in using the email address that received this invitation. The link expires after seven days.' :
+  const detail = invite ? 'Sign in using the email address that received this invitation. The link expires after seven days. If you receive updated invitations, use the one with the highest update number.' :
     'Sign in with your Harborstep account to review the task.';
   const escape = (text: string) => text.replace(/[&<>"']/g, char => (
     { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char] ?? char
   ));
+  const htmlCaption = caption.split(/(\s+)/u).map(part =>
+    (part.match(/\S{1,16}/gu) ?? [part]).map(escape).join('<wbr>')).join('');
   return {
     subject: `Harborstep · ${heading}`,
     text: `Harborstep\n\n${heading}\n${caption}\n\n${label}: ${url.href}\n\n${detail}`,
-    html: `<!doctype html><html lang="en"><meta name="viewport" content="width=device-width,initial-scale=1"><body style="margin:0;background:#f5f5f5;color:#171717;font:16px/1.6 system-ui,sans-serif"><main style="box-sizing:border-box;max-width:560px;margin:24px auto;background:#fff;padding:24px;border:1px solid #e5e5e5;border-radius:10px"><p><strong>Harborstep</strong></p><h1 style="font-size:23px;line-height:1.3">${heading}</h1><p>${escape(caption)}</p><p><a style="display:inline-block;background:#171717;color:white;padding:10px 16px;border-radius:6px" href="${escape(url.href)}">${label}</a></p><p>${detail}</p></main></body></html>`,
+    html: `<!doctype html><html lang="en"><meta name="viewport" content="width=device-width,initial-scale=1"><body style="margin:0;background:#f5f5f5;color:#171717;font:16px/1.6 system-ui,sans-serif"><main style="box-sizing:border-box;max-width:560px;margin:24px auto;background:#fff;padding:24px;border:1px solid #e5e5e5;border-radius:10px"><p><strong>Harborstep</strong></p><h1 style="font-size:23px;line-height:1.3">${heading}</h1><p style="overflow-wrap:anywhere;word-break:break-word">${htmlCaption}</p><p><a style="display:inline-block;background:#171717;color:white;padding:10px 16px;border-radius:6px" href="${escape(url.href)}">${label}</a></p><p>${detail}</p></main></body></html>`,
   };
 }
 
 export async function deliver(batchSize = 20, messageId?: string) {
   const now = new Date();
-  const cutoff = new Date(now.getTime() - 23 * 3_600_000).toISOString();
+  const cutoff = mailCutoff(now);
   const { state } = await read();
-  const candidates = state.mail.filter(item => !item.sent && item.created >= cutoff &&
+  const candidates = state.mail.filter(item => pendingMail(item, cutoff) &&
     (!messageId || item.id === messageId));
   let sent = 0;
   let failed = 0;
-  // Re-read each entry before sending. Stable provider idempotency keys cover overlapping jobs and retries.
   for (const candidate of candidates.slice(0, batchSize)) {
     try {
-      const { state: current, leads } = await read();
-      const mail = current.mail.find(item => item.id === candidate.id && !item.sent);
-      if (!mail) continue;
-      const project = current.projects.find(item => item.id === mail.project);
-      if (!project) continue;
-      const task = project.tasks.find(item => item.id === mail.task);
-      if (mail.kind === 'reminder' && currentRecipient(project, task, leads, new Date()) !== mail.to) {
-        await change(workspace => { workspace.mail = workspace.mail.filter(item => item.id !== mail.id); });
-        continue;
+      // Persist the exact provider body before the first attempt so retries can reuse its key.
+      const payload = await change((current, leads) => {
+        const mail = current.mail.find(item => item.id === candidate.id && pendingMail(item, mailCutoff(new Date())));
+        if (!mail) return;
+        const project = current.projects.find(item => item.id === mail.project);
+        if (!project) return;
+        const task = project.tasks.find(item => item.id === mail.task);
+        if (mail.kind === 'reminder') {
+          const time = new Date();
+          if (currentRecipient(project, task, leads, time) !== mail.to || current.mail.some(item =>
+            item.kind === 'reminder' && item.project === mail.project && item.task === mail.task &&
+            item.to === mail.to && item.sent?.slice(0, 10) === date(time))) {
+            current.mail = current.mail.filter(item => item.id !== mail.id);
+            return;
+          }
+          mail.privateReminder = true;
+        }
+        mail.payload ??= JSON.stringify({
+          from: setting('HARBORSTEP_MAIL_FROM'), to: [mail.to], ...mailMessage(mail, project.name),
+        });
+        return mail.payload;
+      });
+      if (!payload) continue;
+      if (candidate.kind === 'reminder') {
+        const latest = await read();
+        const project = latest.state.projects.find(item => item.id === candidate.project);
+        const queued = latest.state.mail.find(item => item.id === candidate.id);
+        if (!queued || !pendingMail(queued, mailCutoff(new Date())) || !project ||
+          currentRecipient(project, project.tasks.find(task => task.id === candidate.task), latest.leads, new Date()) !== candidate.to) continue;
       }
       await integration('https://api.resend.com/emails', {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${setting('RESEND_API_KEY')}`, 'Content-Type': 'application/json',
-          'Idempotency-Key': `harborstep-${mail.id}`,
+          'Idempotency-Key': `harborstep-${candidate.id}`,
         },
-        body: JSON.stringify({
-          from: setting('HARBORSTEP_MAIL_FROM'), to: [mail.to], ...mailMessage(mail, project.name, task?.title),
-        }),
+        body: payload,
       });
-      await change(workspace => {
-        const row = workspace.mail.find(item => item.id === mail.id);
-        if (row) { row.sent = new Date().toISOString(); delete row.token; }
+      const saved = await change(workspace => {
+        const row = workspace.mail.find(item => item.id === candidate.id);
+        if (!row) return false;
+        row.sent = new Date().toISOString();
+        delete row.token;
+        delete row.payload;
+        return true;
       });
-      sent++;
+      if (saved) sent++;
     } catch {
       // Rotate failures behind other pending recipients without changing the provider key.
-      await change(workspace => deferMail(workspace, candidate.id));
       failed++;
+      try {
+        await change(workspace => deferMail(workspace, candidate.id));
+      } catch {
+        // The failed message is still pending. Continue attempting the current batch.
+      }
     }
   }
   return { sent, failed, remaining: Math.max(0, candidates.length - batchSize) };
+}
+
+export async function invitationDelivery(messageId: string) {
+  await deliver(1, messageId);
+  const { state } = await read();
+  const mail = state.mail.find(item => item.id === messageId);
+  if (!mail || mail.superseded) return 'superseded';
+  if (mail.sent) return 'accepted';
+  return mail.created < mailCutoff(new Date()) ? 'expired' : 'queued';
 }
 
 let storageToken: { value: string; expires: number } | undefined;
@@ -142,13 +181,55 @@ async function storageHeaders() {
   return { Authorization: `Bearer ${storageToken.value}` };
 }
 
-export async function uploadObject(key: string, bytes: Uint8Array<ArrayBuffer>) {
+async function uploadObject(key: string, bytes: Uint8Array<ArrayBuffer>, contentHash: string) {
   const bucket = encodeURIComponent(setting('HARBORSTEP_EVIDENCE_BUCKET'));
   const url = new URL(`https://storage.googleapis.com/upload/storage/v1/b/${bucket}/o`);
   url.search = new URLSearchParams({ uploadType: 'media', name: key, ifGenerationMatch: '0' }).toString();
-  await integration(url, {
+  const response = await fetch(url, {
     method: 'POST', headers: { ...await storageHeaders(), 'Content-Type': 'application/octet-stream' }, body: bytes,
+    cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(12_000),
   });
+  if (response.status === 412) {
+    const saved = await new Response(await readObject(key)).arrayBuffer();
+    if (hashBytes(new Uint8Array(saved)) !== contentHash) throw new AppError(409, 'This upload already saved with different content. Choose the file again.');
+  } else if (!response.ok) {
+    throw new AppError(502, 'Evidence storage is temporarily unavailable.');
+  }
+}
+
+const hashBytes = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
+export const objectKey = (project: string, task: string, file: string) => `harborstep/${project}/${task}/${file}`;
+
+export async function saveEvidence(
+  projectId: string, taskId: string, actorFor: (leads: Lead[]) => Actor,
+  name: string, bytes: Uint8Array<ArrayBuffer>, visibility: Owner, requestKey?: string,
+) {
+  const contentHash = hashBytes(bytes);
+  const fingerprint = digest(JSON.stringify([name, visibility, contentHash]));
+  const { state, leads } = await read();
+  const actor = actorFor(leads);
+  const fileId = requestKey ? digest(JSON.stringify([actor.email, actor.subject, requestKey])) : id();
+  function target(workspace: Workspace, roster: Lead[]) {
+    const current = actorFor(roster);
+    const task = taskFor(projectFor(workspace, current, projectId), current, taskId);
+    if (visibility === 'lead' && !current.lead) throw new AppError(404, 'This item is unavailable.');
+    if (visibility === 'customer' && task.owner !== 'customer') {
+      throw new AppError(400, 'Internal tasks can only hold internal evidence.');
+    }
+    const existing = task.files.find(file => file.id === fileId);
+    if (existing && existing.fingerprint !== fingerprint) {
+      throw new AppError(409, 'This upload already saved with different details. Choose the file again.');
+    }
+    if (!existing && task.files.length >= 30) throw new AppError(409, 'This task has reached its evidence limit.');
+    return { task, existing };
+  }
+  if (target(state, leads).existing) return fileId;
+  await uploadObject(objectKey(projectId, taskId, fileId), bytes, contentHash);
+  await change((workspace, roster) => {
+    const { task, existing } = target(workspace, roster);
+    if (!existing) task.files.push({ id: fileId, name, size: bytes.length, visibility, fingerprint });
+  });
+  return fileId;
 }
 
 export async function readObject(key: string) {

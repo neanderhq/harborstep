@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { apply, AppError, evidenceFor, field, id, projectFor, queueReminders, record, snapshot, taskFor } from '../../../../lib/workflow';
-import type { Actor, Workspace, Lead } from '../../../../lib/workflow';
-import { beginLogin, cookieOptions, equal, finishLogin, loginCookie, loginSeconds, session, sessionCookie, sessionSeconds, sessionValue } from '../../../../lib/identity';
-import { change, deliver, origin, read, readObject, setting, uploadObject } from '../../../../lib/services';
+import { apply, AppError, evidenceFor, field, projectFor, queueReminders, snapshot } from '../../../../lib/workflow';
+import type { Actor, Lead } from '../../../../lib/workflow';
+import { beginLogin, cookieOptions, equal, finishLogin, loginCallbackCookie, loginFailureTarget, loginSeconds, session, sessionCookie, sessionSeconds, sessionValue } from '../../../../lib/identity';
+import { change, deliver, invitationDelivery, objectKey, origin, read, readObject, saveEvidence, setting } from '../../../../lib/services';
+
+import { body, readAction } from '../../../../lib/request-body';
 
 type Context = { params: Promise<{ path?: string[] }> };
 const headers = { 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer' };
@@ -33,65 +35,11 @@ function redirect(url: URL) {
   return NextResponse.redirect(url, { status: 303, headers });
 }
 
-async function body(request: NextRequest, max: number) {
-  const length = Number(request.headers.get('content-length'));
-  if (length > max) throw new AppError(413, 'This submission is too large.');
-  const reader = request.body?.getReader();
-  const parts: Uint8Array[] = [];
-  let size = 0;
-  if (reader) {
-    try {
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        size += value.length;
-        if (size > max) {
-          await reader.cancel();
-          throw new AppError(413, 'This submission is too large.');
-        }
-        parts.push(value);
-      }
-    } finally {
-      reader.releaseLock();
-    }
-  }
-  const buffer = new Uint8Array(size);
-  let offset = 0;
-  for (const part of parts) {
-    buffer.set(part, offset);
-    offset += part.length;
-  }
-  return buffer;
-}
-
-async function readAction(request: NextRequest) {
-  const bytes = await body(request, 64 * 1024);
-  try {
-    return record(JSON.parse(new TextDecoder().decode(bytes)));
-  } catch {
-    throw new AppError(400, 'Enter valid details.');
-  }
-}
-
-function objectKey(project: string, task: string, file: string) {
-  return `harborstep/${project}/${task}/${file}`;
-}
-
 async function evidenceUpload(request: NextRequest, projectId: string, taskId: string) {
   const user = identity(request);
-  const authorize = (state: Workspace, leads: Lead[]) => {
-    const actor = withRole(user, leads);
-    const task = taskFor(projectFor(state, actor, projectId), actor, taskId);
-    if (task.files.length >= 30) throw new AppError(409, 'This task has reached its evidence limit.');
-    const visibility = request.headers.get('x-evidence-visibility') === 'lead' ? 'lead' : 'customer';
-    if (visibility === 'lead' && !actor.lead) throw notFound();
-    if (visibility === 'customer' && task.owner !== 'customer') {
-      throw new AppError(400, 'Internal tasks can only hold internal evidence.');
-    }
-    return { task, visibility } as const;
-  };
-  const { state, leads } = await read();
-  authorize(state, leads);
+  const visibility = request.headers.get('x-evidence-visibility') === 'lead' ? 'lead' : 'customer';
+  const key = request.headers.get('x-evidence-key');
+  if (key !== null && !/^[a-zA-Z0-9_-]{1,64}$/.test(key)) throw new AppError(400, 'Choose the file again.');
   let name: string;
   try {
     name = field(decodeURIComponent(request.headers.get('x-evidence-name') ?? ''), 'a file name', 180);
@@ -101,33 +49,31 @@ async function evidenceUpload(request: NextRequest, projectId: string, taskId: s
   }
   const bytes = await body(request, 8 * 1024 * 1024);
   if (!bytes.length) throw new AppError(400, 'Choose a nonempty file.');
-  const fileId = id();
-  await uploadObject(objectKey(projectId, taskId, fileId), bytes);
-  await change((current, roster) => {
-    const { task, visibility } = authorize(current, roster);
-    task.files.push({ id: fileId, name, size: bytes.length, visibility });
-  });
+  const fileId = await saveEvidence(projectId, taskId, leads => withRole(user, leads), name, bytes, visibility, key ?? undefined);
   return json({ id: fileId }, 201);
 }
 
 export async function GET(request: NextRequest, { params }: Context) {
   const path = (await params).path ?? [];
+  const isCallback = path.join('/') === 'auth/callback';
+  let login: ReturnType<typeof loginCallbackCookie> = undefined;
   try {
     if (path.join('/') === 'auth/login') {
       const login = await beginLogin(request.nextUrl.searchParams);
       const response = redirect(login.redirect);
-      response.cookies.set(loginCookie, login.cookie, { ...cookieOptions, maxAge: loginSeconds });
+      response.cookies.set(login.cookieName, login.cookie, { ...cookieOptions, maxAge: loginSeconds });
       return response;
     }
-    if (path.join('/') === 'auth/callback') {
-      const auth = await finishLogin(request.nextUrl.searchParams, request.cookies.get(loginCookie)?.value);
+    if (isCallback) {
+      login = loginCallbackCookie(request.nextUrl.searchParams, name => request.cookies.get(name)?.value);
+      const auth = await finishLogin(request.nextUrl.searchParams, login?.value);
       const target = new URL('/', origin());
       if (auth.invite) target.searchParams.set('invite', auth.invite);
       if (auth.project) target.searchParams.set('project', auth.project);
       if (auth.task) target.searchParams.set('task', auth.task);
       const response = redirect(target);
       response.cookies.set(sessionCookie, sessionValue(auth.identity), { ...cookieOptions, maxAge: sessionSeconds });
-      response.cookies.set(loginCookie, '', { ...cookieOptions, maxAge: 0 });
+      if (login) response.cookies.set(login.name, '', { ...cookieOptions, maxAge: 0 });
       return response;
     }
     const user = identity(request);
@@ -153,10 +99,9 @@ export async function GET(request: NextRequest, { params }: Context) {
   } catch (error) {
     if (path[0] === 'auth') {
       try {
-        const target = new URL('/', origin());
-        target.searchParams.set('signin', 'failed');
+        const target = loginFailureTarget(request.nextUrl.searchParams, login?.value, isCallback);
         const response = redirect(target);
-        response.cookies.set(loginCookie, '', { ...cookieOptions, maxAge: 0 });
+        if (login) response.cookies.set(login.name, '', { ...cookieOptions, maxAge: 0 });
         return response;
       } catch { /* Return the configuration error when no public origin is configured. */ }
     }
@@ -189,8 +134,7 @@ export async function POST(request: NextRequest, { params }: Context) {
     const result = await change((state, leads) => apply(state, withRole(user, leads), input, leads));
     if (input.action === 'invite' && result) {
       try {
-        const delivery = await deliver(1, result);
-        return json({ delivery: delivery.sent ? 'accepted' : 'queued' });
+        return json({ delivery: await invitationDelivery(result) });
       } catch {
         return json({ delivery: 'queued' });
       }

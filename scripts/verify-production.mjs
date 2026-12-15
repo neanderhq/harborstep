@@ -40,6 +40,11 @@ try {
   await page.screenshot({path:'test-results/mobile.png',fullPage:true});assert.deepEqual(errors,[]);
   execFileSync('docker',['restart',name],{stdio:'pipe'});await waitReady(origin);await page.reload();await page.getByRole('heading',{name:'Customer onboarding'}).waitFor();
   console.log('PASS: built-container health/404, rendered shell, static JS, restart and mobile-width smoke. Managed role and provider journeys use the separate staging probe.');
+  await browser.close();
+  browser = undefined;
+  execFileSync(process.execPath, ['--test', 'tests/harborstep.browser.mjs'], {
+    env: { ...process.env, HARBORSTEP_BROWSER_ORIGIN: origin }, stdio: 'inherit',
+  });
 } finally {
   await browser?.close();const result=spawnSync('docker',['rm','--force',name],{stdio:'pipe'});
   if(result.status!==0)throw new Error('Container cleanup failed: '+name);

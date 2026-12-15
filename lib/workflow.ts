@@ -4,23 +4,27 @@ export type Owner = 'lead' | 'customer';
 export type Actor = { email: string; name: string; subject: string; lead: boolean };
 export type Lead = { email: string; name: string };
 export type PlanTask = { id: string; title: string; milestone: string; owner: Owner; days: number; dependencies: string[] };
-export type Plan = { id: string; name: string; tasks: PlanTask[] };
-export type Evidence = { id: string; name: string; size: number; visibility: Owner };
+export type Plan = { id: string; name: string; tasks: PlanTask[]; version?: number };
+type CreationRequest = { key: string; details: string };
+type StoredPlan = Plan & { creationRequest?: CreationRequest };
+export type Evidence = { id: string; name: string; size: number; visibility: Owner; fingerprint?: string };
 export type Task = Omit<PlanTask, 'days'> & {
-  due: string; assignee: string; completedAt?: string;
-  comments: { id: string; author: string; text: string; at: string; visibility: Owner }[];
+  due: string; assignee: string; completedAt?: string; version?: number;
+  comments: { id: string; author: string; text: string; at: string; visibility: Owner; creationRequest?: CreationRequest }[];
   files: Evidence[];
 };
 export type Project = {
   id: string; name: string; customer: string; plan: string; lead: string; liveAt?: string;
-  contacts: Record<string, string>; tasks: Task[];
+  contacts: Record<string, string>; tasks: Task[]; launchRequest?: { key: string; details: string };
 };
-type Invite = { digest: string; project: string; email: string; expires: string; redeemed?: boolean };
+type Invite = { digest: string; project: string; email: string; expires: string; redeemed?: boolean; update?: number };
+type InviteRequest = { key: string; details: string; project: string; message: string; expires: string };
 export type Mail = {
   id: string; kind: 'invitation' | 'reminder'; to: string; project: string; created: string;
-  task?: string; token?: string; sent?: string;
+  task?: string; token?: string; sent?: string; payload?: string; privateReminder?: true;
+  invitationUpdate?: number; superseded?: true;
 };
-export type Workspace = { plans: Plan[]; projects: Project[]; invites: Invite[]; mail: Mail[] };
+export type Workspace = { plans: StoredPlan[]; projects: Project[]; invites: Invite[]; mail: Mail[]; inviteRequests?: InviteRequest[] };
 
 export function deferMail(state: Workspace, id: string) {
   const index = state.mail.findIndex(item => item.id === id && !item.sent);
@@ -40,6 +44,10 @@ const day = 86_400_000;
 export const id = () => randomUUID();
 export const date = (now: Date) => now.toISOString().slice(0, 10);
 const addDays = (now: Date, days: number) => new Date(now.getTime() + day * days);
+// Leave time for a retry to finish inside the provider's 24-hour idempotency window.
+export const mailCutoff = (now: Date) => new Date(now.getTime() - 23 * 3_600_000).toISOString();
+export const pendingMail = (mail: Mail, cutoff: string) =>
+  !mail.sent && mail.created >= cutoff && (mail.kind !== 'reminder' || !mail.payload || mail.privateReminder === true);
 const missing = () => new AppError(404, 'This item is unavailable.');
 export const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 
@@ -119,7 +127,7 @@ export function snapshot(state: Workspace, actor: Actor, leads: Lead[], now = ne
     actor: { email: actor.email, name: actor.name, lead: actor.lead },
     today: date(now),
     leads: actor.lead ? leads : [],
-    plans: actor.lead ? state.plans : [],
+    plans: actor.lead ? state.plans.map(({ id, name, tasks, version }) => ({ id, name, tasks, version: version ?? 0 })) : [],
     projects: projects.map(project => ({
       id: project.id, name: project.name, customer: project.customer,
       plan: actor.lead ? project.plan : '', lead: actor.lead ? project.lead : '', liveAt: project.liveAt,
@@ -128,17 +136,45 @@ export function snapshot(state: Workspace, actor: Actor, leads: Lead[], now = ne
         ...state.invites.filter(item => item.project === project.id && !item.redeemed && item.expires > now.toISOString())
           .map(item => item.email),
       ])] : [],
+      failedInvitations: actor.lead ? state.mail.filter(mail =>
+        mail.kind === 'invitation' && mail.project === project.id && !mail.sent &&
+        mail.created < mailCutoff(now) && !Object.hasOwn(project.contacts, mail.to),
+      ).map(mail => mail.to) : [],
       tasks: project.tasks.filter(task => actor.lead || (task.owner === 'customer' && task.assignee === actor.email))
         .map(task => ({
-          ...task, blocked: blocked(project, task), dependencies: actor.lead ? task.dependencies : [],
-          files: task.files.filter(file => actor.lead || file.visibility === 'customer'),
-          comments: task.comments.filter(comment => actor.lead || comment.visibility === 'customer'),
+          ...task, version: actor.lead ? task.version ?? 0 : undefined,
+          blocked: blocked(project, task), dependencies: actor.lead ? task.dependencies : [],
+          files: task.files.filter(file => actor.lead || file.visibility === 'customer')
+            .map(({ id, name, size, visibility }) => ({ id, name, size, visibility })),
+          comments: task.comments.filter(comment => actor.lead || comment.visibility === 'customer')
+            .map(({ id, author, text, at, visibility }) => ({ id, author, text, at, visibility })),
         })),
     })),
   };
 }
 
-function savePlan(state: Workspace, input: Record<string, unknown>) {
+function nextVersion(item: { version?: number }, expected: unknown) {
+  const version = item.version ?? 0;
+  if (expected !== version) throw new AppError(409, 'This record changed. Close the editor and reopen it to see the latest values before saving.');
+  return version + 1;
+}
+
+function creationRequest(actor: Actor, value: unknown, details: unknown): CreationRequest | undefined {
+  if (value === undefined) return;
+  const key = field(value, 'a submission key', 64);
+  return { key: digest(JSON.stringify([actor.subject, actor.email, key])), details: digest(JSON.stringify(details)) };
+}
+
+function replayCreation<T extends { creationRequest?: CreationRequest }>(items: T[], request?: CreationRequest) {
+  if (!request) return;
+  const existing = items.find(item => item.creationRequest?.key === request.key);
+  if (existing && existing.creationRequest?.details !== request.details) {
+    throw new AppError(409, 'This submission already saved with different details. Reopen the form to start a new submission.');
+  }
+  return existing;
+}
+
+function savePlan(state: Workspace, actor: Actor, input: Record<string, unknown>) {
   const existing = input.id ? state.plans.find(item => item.id === input.id) : undefined;
   if (input.id && !existing) throw missing();
   const name = field(input.name, 'a plan name');
@@ -157,16 +193,34 @@ function savePlan(state: Workspace, input: Record<string, unknown>) {
     };
   });
   checkGraph(tasks);
-  if (existing) Object.assign(existing, { name, tasks });
-  else state.plans.push({ id: id(), name, tasks });
+  if (existing) Object.assign(existing, { name, tasks, version: nextVersion(existing, input.version) });
+  else {
+    const request = creationRequest(actor, input.creationKey, [name, tasks]);
+    if (!replayCreation(state.plans, request)) state.plans.push({ id: id(), name, tasks, creationRequest: request });
+  }
 }
 
 function launch(state: Workspace, actor: Actor, input: Record<string, unknown>, now: Date) {
-  const plan = state.plans.find(item => item.id === input.plan);
+  const name = field(input.name, 'a project name');
+  const customer = field(input.customer, 'a customer name');
+  const planId = field(input.plan, 'a plan');
+  const key = input.launchKey === undefined ? undefined : field(input.launchKey, 'a launch key', 64);
+  const launchRequest = key ? {
+    key: digest(JSON.stringify([actor.subject, actor.email, key])),
+    details: digest(JSON.stringify([name, customer, planId])),
+  } : undefined;
+  const existing = launchRequest && state.projects.find(project => project.launchRequest?.key === launchRequest.key);
+  if (existing && launchRequest) {
+    if (existing.launchRequest?.details !== launchRequest.details) {
+      throw new AppError(409, 'This launch already saved with different details. Cancel and reopen the launch form to start a separate project.');
+    }
+    return existing;
+  }
+  const plan = state.plans.find(item => item.id === planId);
   if (!plan) throw missing();
   const keys = new Map(plan.tasks.map(task => [task.id, id()]));
   const project: Project = {
-    id: id(), name: field(input.name, 'a project name'), customer: field(input.customer, 'a customer name'),
+    id: id(), name, customer, launchRequest,
     plan: plan.name, lead: actor.email, contacts: {},
     tasks: plan.tasks.map(({ days, ...task }) => ({
       ...task, id: keys.get(task.id)!, dependencies: task.dependencies.map(key => keys.get(key)!),
@@ -178,25 +232,56 @@ function launch(state: Workspace, actor: Actor, input: Record<string, unknown>, 
   return project;
 }
 
-function invite(state: Workspace, project: Project, input: Record<string, unknown>, now: Date) {
+function invite(state: Workspace, actor: Actor, project: Project, input: Record<string, unknown>, now: Date) {
   const to = email(input.email);
+  const requestKey = input.inviteKey === undefined ? undefined : field(input.inviteKey, 'an invitation key', 64);
+  const key = requestKey && digest(JSON.stringify([actor.email, actor.subject, requestKey]));
+  const details = digest(JSON.stringify([project.id, to, input.replaceUnavailable === true]));
+  const timestamp = now.toISOString();
+  const requests = (state.inviteRequests ?? []).filter(item => item.expires > timestamp);
+  const existing = key && requests.find(item => item.key === key && item.project === project.id);
+  if (existing) {
+    if (existing.details !== details) throw new AppError(409, 'This invitation already saved with different details. Reopen the form to send a different invitation.');
+    return existing.message;
+  }
   if (project.contacts[to]) throw new AppError(409, 'This contact already has project access.');
   const token = randomBytes(32).toString('base64url');
-  const previous = new Set(state.invites.filter(item => item.project === project.id && item.email === to).map(item => item.digest));
-  state.invites = state.invites.filter(item => !previous.has(item.digest) && item.expires > now.toISOString());
-  state.mail = state.mail.filter(item => !item.token || !previous.has(digest(item.token)));
-  state.invites.push({ digest: digest(token), project: project.id, email: to, expires: addDays(now, 7).toISOString() });
+  const previous = state.invites.find(item => item.project === project.id && item.email === to);
+  const update = previous ? (previous.update ?? 0) + 1 : undefined;
+  state.invites = state.invites.filter(item => (item.project !== project.id || item.email !== to) && item.expires > timestamp);
+  state.mail = state.mail.filter(item => {
+    if (item.kind !== 'invitation' || item.project !== project.id || item.to !== to) return true;
+    if (!item.sent) return false;
+    item.superseded = true;
+    return true;
+  });
+  const expires = addDays(now, 7).toISOString();
+  state.invites.push({ digest: digest(token), project: project.id, email: to, expires, update });
   const messageId = id();
-  state.mail.push({ id: messageId, kind: 'invitation', to, project: project.id, created: now.toISOString(), token });
+  if (key) state.inviteRequests = [...requests, { key, details, project: project.id, message: messageId, expires }];
+  state.mail.push({ id: messageId, kind: 'invitation', to, project: project.id, created: timestamp, token,
+    invitationUpdate: update });
   for (const task of project.tasks) {
-    if (task.owner === 'customer' && !task.assignee && !task.completedAt) task.assignee = to;
+    if (task.owner !== 'customer' || task.completedAt || task.assignee === to) continue;
+    const stranded = input.replaceUnavailable === true && task.assignee &&
+      !Object.hasOwn(project.contacts, task.assignee) && !state.invites.some(item =>
+        item.project === project.id && item.email === task.assignee && !item.redeemed);
+    if (!task.assignee || stranded) {
+      task.assignee = to;
+      task.version = (task.version ?? 0) + 1;
+    }
   }
   return messageId;
 }
 
 export function redeem(state: Workspace, actor: Actor, token: string, now = new Date()) {
-  const invitation = state.invites.find(item => item.digest === digest(token) && item.email === actor.email);
-  if (!invitation || invitation.expires <= now.toISOString()) throw missing();
+  const invitation = state.invites.find(item => item.digest === digest(token));
+  if (!invitation || invitation.expires <= now.toISOString()) {
+    throw new AppError(410, 'This invitation is unavailable. Ask your project lead for a new link.');
+  }
+  if (invitation.email !== actor.email) {
+    throw new AppError(403, 'To accept this invitation, switch accounts and sign in with the email that received it.');
+  }
   const project = state.projects.find(item => item.id === invitation.project);
   if (!project) throw missing();
   if (project.contacts[actor.email] === actor.subject) return project.id;
@@ -208,6 +293,7 @@ export function redeem(state: Workspace, actor: Actor, token: string, now = new 
 
 function editTask(state: Workspace, project: Project, task: Task, input: Record<string, unknown>, leads: Lead[], now: Date) {
   if (task.completedAt) throw new AppError(409, 'Reopen the task before editing it.');
+  const version = nextVersion(task, input.version);
   const due = field(input.due, 'a deadline');
   const parsed = new Date(due + 'T00:00:00.000Z');
   if (!/^\d{4}-\d{2}-\d{2}$/.test(due) || Number.isNaN(parsed.valueOf()) || date(parsed) !== due) {
@@ -223,7 +309,7 @@ function editTask(state: Workspace, project: Project, task: Task, input: Record<
   }
   const updated = {
     ...task, title: field(input.title, 'a task title'), milestone: field(input.milestone, 'a milestone'),
-    due, owner: type, assignee, dependencies: dependencies(input.dependencies),
+    due, owner: type, assignee, dependencies: dependencies(input.dependencies), version,
   };
   checkGraph(project.tasks.map(item => item.id === task.id ? updated : item));
   Object.assign(task, updated);
@@ -234,10 +320,10 @@ export function apply(state: Workspace, actor: Actor, input: Record<string, unkn
   if (action === 'redeem') return redeem(state, actor, field(input.token, 'an invitation', 64), now);
   if (action === 'save-plan' || action === 'launch' || action === 'sample') {
     if (!actor.lead) throw missing();
-    if (action === 'save-plan') return savePlan(state, input);
+    if (action === 'save-plan') return savePlan(state, actor, input);
     if (action === 'launch') return launch(state, actor, input, now).id;
     if (!state.plans.length && !state.projects.length) {
-      savePlan(state, { name: 'Pilot onboarding', tasks: [
+      savePlan(state, actor, { name: 'Pilot onboarding', tasks: [
         { id: 'prepare', title: 'Prepare kickoff', milestone: 'Kickoff', owner: 'lead', days: 0, dependencies: [] },
         { id: 'approve', title: 'Approve launch checklist', milestone: 'Launch readiness', owner: 'customer', days: 3, dependencies: [] },
         { id: 'access', title: 'Confirm production access', milestone: 'Launch readiness', owner: 'lead', days: 5, dependencies: ['approve'] },
@@ -251,33 +337,41 @@ export function apply(state: Workspace, actor: Actor, input: Record<string, unkn
   const project = projectFor(state, actor, field(input.project, 'a project'));
   if (action === 'invite' || action === 'go-live') {
     if (!actor.lead) throw missing();
-    if (action === 'invite') return invite(state, project, input, now);
+    if (action === 'invite') return invite(state, actor, project, input, now);
     if (project.tasks.some(task => !task.completedAt)) throw new AppError(409, 'Complete all required tasks before go-live.');
     project.liveAt ??= now.toISOString();
     return;
   }
   const task = taskFor(project, actor, field(input.task, 'a task'));
   if (action === 'comment') {
-    const visibility = actor.lead ? input.visibility ?? 'lead' : 'customer';
+    const visibility = input.visibility ?? (actor.lead ? 'lead' : 'customer');
     if (visibility !== 'lead' && visibility !== 'customer') throw new AppError(400, 'Choose a comment audience.');
+    if (visibility === 'lead' && !actor.lead) throw new AppError(403, 'Lead access is required to post an internal comment.');
     if (visibility === 'customer' && task.owner !== 'customer') throw new AppError(409, 'This task is internal.');
-    task.comments.push({
-      id: id(), author: actor.name, text: field(input.text, 'a comment', 3000), at: now.toISOString(),
-      visibility,
+    const text = field(input.text, 'a comment', 3000);
+    const request = creationRequest(actor, input.creationKey, [visibility, text]);
+    if (!replayCreation(task.comments, request)) task.comments.push({
+      id: id(), author: actor.name, text, at: now.toISOString(), visibility, creationRequest: request,
     });
     return;
   }
   if (project.liveAt) throw new AppError(409, 'This project has already gone live.');
   if (action === 'complete') {
     if (blocked(project, task)) throw new AppError(409, 'Complete the dependencies first.');
-    task.completedAt ??= now.toISOString();
+    if (!task.completedAt) {
+      task.completedAt = now.toISOString();
+      task.version = (task.version ?? 0) + 1;
+    }
     return;
   }
   if (action === 'reopen' && actor.lead) {
     if (project.tasks.some(item => item.completedAt && item.dependencies.includes(task.id))) {
       throw new AppError(409, 'Reopen completed dependent tasks first.');
     }
-    delete task.completedAt;
+    if (task.completedAt) {
+      delete task.completedAt;
+      task.version = (task.version ?? 0) + 1;
+    }
     return;
   }
   if (action === 'edit-task' && actor.lead) return editTask(state, project, task, input, leads, now);
@@ -292,14 +386,25 @@ export function currentRecipient(project: Project, task: Task | undefined, leads
 
 export function queueReminders(state: Workspace, leads: Lead[], now: Date) {
   const cutoff = addDays(now, -7).toISOString();
-  state.mail = state.mail.filter(item => item.created >= cutoff);
+  state.mail = state.mail.filter(item => item.created >= cutoff || (item.kind === 'invitation' && !item.sent &&
+    !state.projects.some(project => project.id === item.project && Object.hasOwn(project.contacts, item.to))));
+  const retryCutoff = mailCutoff(now);
+  for (const item of state.mail) {
+    if (item.kind === 'invitation' && !item.sent && item.created < retryCutoff) {
+      delete item.token;
+      delete item.payload;
+    }
+  }
+  const today = date(now);
   const existing = new Set(state.mail.map(item => item.id));
   for (const project of state.projects) {
     for (const task of project.tasks) {
       const to = currentRecipient(project, task, leads, now);
       if (!to) continue;
-      const key = digest(`${date(now)}|${project.id}|${task.id}|${to}`);
+      const key = digest(`${today}|${project.id}|${task.id}|${to}`);
       if (existing.has(key)) continue;
+      if (state.mail.some(item => item.kind === 'reminder' && item.project === project.id &&
+        item.task === task.id && item.to === to && (pendingMail(item, retryCutoff) || item.sent?.slice(0, 10) === today))) continue;
       state.mail.push({ id: key, kind: 'reminder', to, project: project.id, task: task.id, created: now.toISOString() });
     }
   }

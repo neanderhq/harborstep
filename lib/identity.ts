@@ -1,14 +1,20 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { AppError, email } from './workflow';
-import { integration, origin, setting } from './services';
+import { AppError, email } from './workflow.ts';
+import { integration, origin, setting } from './services.ts';
 
 export type Identity = { email: string; name: string; subject: string };
-type Login = { verifier: string; state: string; invite?: string; project?: string; task?: string };
+type Destination = { invite?: string; project?: string; task?: string };
+type Login = Destination & { verifier: string; state: string; deadline?: number };
 export const sessionCookie = '__Host-harborstep';
-export const loginCookie = '__Host-harborstep-login';
+const loginCookie = '__Host-harborstep-login';
+export function loginCookieName(parameters: URLSearchParams) {
+  const state = parameters.get('state');
+  return state && /^[a-zA-Z0-9_-]{43}$/.test(state) ? `${loginCookie}-${state}` : undefined;
+}
 export const cookieOptions = { httpOnly: true, sameSite: 'lax', secure: true, path: '/' } as const;
 export const sessionSeconds = 8 * 60 * 60;
-export const loginSeconds = 600;
+export const loginSeconds = sessionSeconds;
+const authorizationSeconds = 600;
 const random = () => randomBytes(32).toString('base64url');
 
 export function equal(left: string, right: string) {
@@ -43,6 +49,34 @@ export const sessionValue = (value: Identity) => seal(value, 'session', sessionS
 const callback = () => origin() + '/api/workspace/auth/callback';
 const safeKey = (value: string | null) => value && /^[a-zA-Z0-9_-]{1,64}$/.test(value) ? value : undefined;
 
+function destination(parameters: URLSearchParams): Destination {
+  return { invite: safeKey(parameters.get('invite')), project: safeKey(parameters.get('project')), task: safeKey(parameters.get('task')) };
+}
+
+function callbackLogin(parameters: URLSearchParams, cookie: string | undefined) {
+  const login = open<Login>(cookie, 'login');
+  if (login && equal(login.state, parameters.get('state') ?? '')) return login;
+}
+
+export function loginCallbackCookie(parameters: URLSearchParams, getCookie: (name: string) => string | undefined) {
+  const name = loginCookieName(parameters);
+  if (!name) return;
+  const value = getCookie(name);
+  if (value) return { name, value };
+  const legacy = getCookie(loginCookie);
+  if (callbackLogin(parameters, legacy)) return { name: loginCookie, value: legacy };
+}
+
+export function loginFailureTarget(parameters: URLSearchParams, cookie: string | undefined, isCallback: boolean) {
+  const saved = isCallback ? callbackLogin(parameters, cookie) : destination(parameters);
+  const target = new URL('/', origin());
+  target.searchParams.set('signin', 'failed');
+  for (const key of ['invite', 'project', 'task'] as const) {
+    if (saved?.[key]) target.searchParams.set(key, saved[key]);
+  }
+  return target;
+}
+
 async function discovery() {
   const issuer = setting('HARBORSTEP_OIDC_ISSUER');
   if (new URL(issuer).protocol !== 'https:') throw new AppError(503, 'Harborstep setup is incomplete.');
@@ -59,8 +93,7 @@ async function discovery() {
 export async function beginLogin(parameters: URLSearchParams) {
   const discoveryData = await discovery();
   const value: Login = {
-    verifier: random(), state: random(), invite: safeKey(parameters.get('invite')),
-    project: safeKey(parameters.get('project')), task: safeKey(parameters.get('task')),
+    ...destination(parameters), verifier: random(), state: random(), deadline: Date.now() + authorizationSeconds * 1000,
   };
   const redirect = new URL(discoveryData.authorization_endpoint);
   redirect.search = new URLSearchParams({
@@ -68,13 +101,14 @@ export async function beginLogin(parameters: URLSearchParams) {
     redirect_uri: callback(), state: value.state, code_challenge_method: 'S256',
     code_challenge: createHash('sha256').update(value.verifier).digest('base64url'),
   }).toString();
-  return { redirect, cookie: seal(value, 'login', loginSeconds) };
+  if (parameters.get('switch') === '1') redirect.searchParams.set('prompt', 'select_account');
+  return { redirect, cookie: seal(value, 'login', loginSeconds), cookieName: `${loginCookie}-${value.state}` };
 }
 
 export async function finishLogin(parameters: URLSearchParams, cookie: string | undefined) {
-  const login = open<Login>(cookie, 'login');
+  const login = callbackLogin(parameters, cookie);
   const code = parameters.get('code');
-  if (!login || !code || !equal(login.state, parameters.get('state') ?? '')) {
+  if (!login || !code || (login.deadline !== undefined && login.deadline <= Date.now())) {
     throw new AppError(400, 'Sign-in expired. Start again from Harborstep.');
   }
   const data = await discovery();

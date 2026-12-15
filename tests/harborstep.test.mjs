@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { randomUUID } from 'node:crypto';
+import { readAction } from '../lib/request-body.ts';
 import { apply, deferMail, evidenceFor, queueReminders, currentRecipient, snapshot } from '../lib/workflow.ts';
 
 const lead = { email: 'lead@example.test', name: 'Pilot Lead', subject: 'lead', lead: true };
@@ -55,14 +57,39 @@ test('go-live requires completion and the assigned customer clears the dependenc
   assert.equal(snapshot(state, lead, leads).projects[0].liveAt, start.toISOString());
 });
 
+test('creation keys survive storage and distinguish plan and comment retries from new submissions', () => {
+  const { state, run, launch, invite } = fixture();
+  const project = launch('Cedar Tools');
+  run(cedar, { action: 'redeem', token: invite(project, cedar) });
+  const plan = { action: 'save-plan', name: 'Retry plan', tasks: state.plans[0].tasks, creationKey: 'plan-form' };
+  const comment = { action: 'comment', project: project.id, task: project.tasks[0].id, text: 'Review this.', creationKey: 'comment-form' };
+  run(lead, plan);
+  run(cedar, comment);
+  const reopened = JSON.parse(JSON.stringify(state));
+  const submit = (actor, input) => apply(reopened, actor, input, leads, later);
+  submit(lead, plan);
+  submit(cedar, comment);
+  assert.equal(reopened.plans.length, 2);
+  assert.equal(reopened.projects[0].tasks[0].comments.length, 1);
+  assert.throws(() => submit(lead, { ...plan, name: 'Changed plan' }), status(409));
+  assert.throws(() => submit(cedar, { ...comment, text: 'Changed comment' }), status(409));
+  assert.throws(() => submit(vale, comment), status(404));
+  submit(otherLead, plan);
+  submit(cedar, { ...comment, creationKey: 'new-comment-form' });
+  const view = snapshot(reopened, lead, leads);
+  assert.equal(view.plans.length, 3);
+  assert.equal(view.projects[0].tasks[0].comments.length, 2);
+  assert.ok(!JSON.stringify(view).includes('creationRequest'));
+});
+
 test('portal privacy applies to direct resources, invitation identity, and projected fields', () => {
   const { state, run, launch, invite } = fixture();
   const cedarProject = launch('Cedar Tools');
   const valeProject = launch('Vale Studio');
   const cedarToken = invite(cedarProject, cedar);
   const valeToken = invite(valeProject, vale);
-  assert.throws(() => run(cedar, { action: 'redeem', token: valeToken }), status(404));
-  assert.throws(() => run(cedar, { action: 'redeem', token: cedarToken }, new Date('2026-10-09')), status(404));
+  assert.throws(() => run(cedar, { action: 'redeem', token: valeToken }), status(403));
+  assert.throws(() => run(cedar, { action: 'redeem', token: cedarToken }, new Date('2026-10-09')), status(410));
   run(cedar, { action: 'redeem', token: cedarToken });
   run(vale, { action: 'redeem', token: valeToken });
   assert.throws(() => run({ ...cedar, subject: 'different-user' }, { action: 'redeem', token: cedarToken }), status(404));
@@ -96,7 +123,7 @@ test('daily reminders are deduplicated and queued for the current owner after re
   assert.equal(currentRecipient(project, approval, leads, later), '');
   assert.equal(currentRecipient(project, review, leads, later), lead.email);
 
-  run(lead, { ...review, action: 'edit-task', task: review.id, project: project.id, assignee: otherLead.email });
+  run(lead, { ...review, action: 'edit-task', task: review.id, project: project.id, version: 0, assignee: otherLead.email });
   assert.notEqual(currentRecipient(project, review, leads, later), lead.email);
   run(cedar, { action: 'redeem', token });
   queueReminders(state, leads, later);
@@ -114,7 +141,7 @@ test('a plan rejects cyclic dependencies and edits preserve launched project dat
   const tasks = plan.tasks.map(task => ({ ...task }));
   tasks[0].dependencies = ['review'];
   assert.throws(() => run(lead, { action: 'save-plan', id: plan.id, name: 'Cycle', tasks }), status(400));
-  run(lead, { action: 'save-plan', id: plan.id, name: 'Pilot v2', tasks: [plan.tasks[0]] });
+  run(lead, { action: 'save-plan', id: plan.id, version: 0, name: 'Pilot v2', tasks: [plan.tasks[0]] });
   assert.equal(project.plan, 'Pilot');
   assert.equal(project.tasks.length, 2);
   assert.equal(launch('Cedar Tools').tasks.length, 1);
@@ -138,7 +165,7 @@ test('replacing a pending invitation invalidates the earlier link', () => {
   const second = invite(project, cedar);
   assert.notEqual(first, second);
   assert.equal(state.mail.filter(mail => mail.kind === 'invitation').length, 1);
-  assert.throws(() => run(cedar, { action: 'redeem', token: first }), status(404));
+  assert.throws(() => run(cedar, { action: 'redeem', token: first }), status(410));
   assert.equal(run(cedar, { action: 'redeem', token: second }), project.id);
   assert.equal(run(cedar, { action: 'redeem', token: second }), project.id);
 });
@@ -151,7 +178,7 @@ test('reclassifying an internal task preserves private comments and evidence', (
   run(cedar, { action: 'redeem', token });
   run(lead, { action: 'comment', project: project.id, task: review.id, text: 'Internal discussion' });
   review.files.push({ id: 'internal', name: 'internal.txt', visibility: 'lead', size: 8 });
-  run(lead, { ...review, action: 'edit-task', project: project.id, task: review.id, owner: 'customer', assignee: cedar.email });
+  run(lead, { ...review, action: 'edit-task', project: project.id, task: review.id, version: 0, owner: 'customer', assignee: cedar.email });
   const draft = { action: 'comment', project: project.id, task: review.id, text: 'Draft before reassignment' };
   run(lead, { ...draft, visibility: 'lead' });
   run(lead, draft);
@@ -170,4 +197,82 @@ test('a failed delivery batch cannot starve the next recipient', () => {
   for (const item of state.mail.slice(0, 20)) deferMail(state, item.id);
   assert.equal(state.mail[0].id, '20');
   assert.equal(new Set(state.mail.map(item => item.id)).size, 21);
+});
+
+test('a lead who loses the role cannot publish a stale internal draft to a contact', () => {
+  const { state, run, launch, invite } = fixture();
+  const project = launch('Cedar Tools');
+  const task = project.tasks[0];
+  run(cedar, { action: 'redeem', token: invite(project, cedar) });
+  run(vale, { action: 'redeem', token: invite(project, vale) });
+  const draft = { action: 'comment', project: project.id, task: task.id, visibility: 'lead', text: 'Internal draft' };
+  assert.equal(snapshot(state, { ...cedar, lead: true }, leads).actor.lead, true);
+  assert.throws(() => run(cedar, draft), status(403));
+  run(lead, { ...task, action: 'edit-task', project: project.id, task: task.id, assignee: vale.email });
+  assert.deepEqual(snapshot(state, vale, leads).projects[0].tasks[0].comments, []);
+  assert.deepEqual(task.comments, []);
+});
+
+test('two leads editing the same task and plan cannot overwrite the first save', () => {
+  const { state, run, launch } = fixture();
+  const project = launch('Cedar Tools');
+  const first = snapshot(state, lead, leads);
+  const stale = snapshot(state, otherLead, leads);
+  const edit = { action: 'edit-task', project: project.id, task: project.tasks[1].id };
+  run(lead, { ...first.projects[0].tasks[1], ...edit, assignee: otherLead.email });
+  const conflict = error => error.status === 409 && /reopen/.test(error.message);
+  assert.throws(() => run(otherLead, { ...stale.projects[0].tasks[1], ...edit, title: 'Stale title edit' }), conflict);
+  assert.equal(project.tasks[1].assignee, otherLead.email);
+  assert.equal(project.tasks[1].title, 'Internal review');
+  run(lead, { ...first.plans[0], action: 'save-plan', name: 'New plan name' });
+  assert.throws(() => run(otherLead, { ...stale.plans[0], action: 'save-plan', tasks: stale.plans[0].tasks.slice(0, 1) }), conflict);
+  assert.equal(state.plans[0].name, 'New plan name');
+  assert.equal(state.plans[0].tasks.length, 2);
+});
+
+test('retrying the same launch after the committed response is lost returns its original project', () => {
+  const { state } = fixture();
+  const payload = { action: 'launch', name: 'Cedar launch', customer: 'Cedar Tools',
+    plan: state.plans[0].id, launchKey: randomUUID() };
+  apply(state, lead, payload, leads, start);
+  const persisted = JSON.parse(JSON.stringify(state));
+  const result = apply(persisted, lead, payload, leads, later);
+  assert.equal(result, state.projects[0].id);
+  assert.deepEqual(persisted.projects, state.projects);
+  assert.throws(() => apply(persisted, lead, { ...payload, name: 'Different launch' }, leads), status(409));
+});
+
+test('the action reader accepts a dense 60-task plan and launch preserves all 1,770 edges', async () => {
+  const state = empty();
+  const ids = Array.from({ length: 60 }, () => randomUUID());
+  const tasks = ids.map((id, index) => ({
+    id, title: 'Task ' + index, milestone: 'Pilot', owner: 'lead', days: index, dependencies: ids.slice(0, index),
+  }));
+  const encoded = JSON.stringify({ action: 'save-plan', name: 'Complete graph', tasks });
+  assert.ok(Buffer.byteLength(encoded) > 64 * 1024);
+  const request = new Request('https://harborstep.example.test/api/workspace', { method: 'POST', body: encoded });
+  apply(state, lead, await readAction(request), leads, start);
+  apply(state, lead, { action: 'launch', plan: state.plans[0].id, name: 'Dense project', customer: 'Cedar Tools' }, leads, start);
+  const reopened = snapshot(JSON.parse(JSON.stringify(state)), lead, leads, start).projects[0].tasks;
+  assert.equal(reopened.length, 60);
+  const newIds = reopened.map(task => task.id);
+  for (const [index, task] of reopened.entries()) assert.deepEqual(task.dependencies, newIds.slice(0, index));
+});
+
+test('the replacement invite can transfer stranded tasks and preserves assignments with access', () => {
+  const { state, run, launch, invite } = fixture();
+  const project = launch('Cedar Tools');
+  invite(project, cedar);
+  const [task, internal] = project.tasks;
+  const active = { ...vale, email: 'active@example.test' };
+  run(lead, { action: 'invite', project: project.id, email: active.email }, later);
+  run(active, { action: 'redeem', token: state.mail.at(-1).token }, later);
+  run(lead, { ...internal, action: 'edit-task', project: project.id, task: internal.id,
+    version: 0, owner: 'customer', assignee: active.email }, later);
+  const expired = new Date('2026-10-10T12:00:00Z');
+  run(lead, { action: 'invite', project: project.id, email: vale.email, replaceUnavailable: true }, expired);
+  run(vale, { action: 'redeem', token: state.mail.at(-1).token }, expired);
+  assert.equal(task.assignee, vale.email);
+  assert.deepEqual(snapshot(state, vale, leads, expired).projects[0].tasks.map(item => item.id), [task.id]);
+  assert.deepEqual(snapshot(state, active, leads, expired).projects[0].tasks.map(item => item.id), [internal.id]);
 });

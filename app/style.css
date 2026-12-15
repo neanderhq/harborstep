@@ -25,7 +25,7 @@
 body { margin: 0; background: var(--background); color: var(--foreground); font: 16px/1.5 system-ui, sans-serif; }
 h1, h2, h3, p { margin: 0; }
 h1 { font-size: clamp(1.65rem, 4vw, 2rem); line-height: 1.2; letter-spacing: -.035em; font-weight: 650; overflow-wrap: anywhere; }
-h2 { font-size: 1.0625rem; line-height: 1.4; letter-spacing: -.015em; }
+h2 { font-size: 1.0625rem; line-height: 1.4; letter-spacing: -.015em; overflow-wrap: anywhere; }
 h3 { font-size: .875rem; font-weight: 650; }
 p, small, strong, dd { overflow-wrap: anywhere; }
 a { color: inherit; text-underline-offset: .2em; }
@@ -127,7 +127,7 @@ progress::-moz-progress-bar { background: var(--blue-start); border-radius: 999p
 .task-fields { min-width: 0; margin: 0; border: 1px solid var(--border); border-radius: .5rem; padding: .85rem; }
 .task-fields legend { padding: 0 .35rem; font-size: .875rem; font-weight: 600; }
 .milestone { border-top: 1px solid var(--border); }
-.milestone h3 { padding: .55rem 1rem; background: var(--sidebar); }
+.milestone h3 { padding: .55rem 1rem; background: var(--sidebar); overflow-wrap: anywhere; }
 .milestone .record:last-child { border-radius: 0; }
 .milestone:last-child .record:last-child { border-bottom-left-radius: var(--radius); border-bottom-right-radius: var(--radius); }
 .selected-task { margin-bottom: 1.25rem; }
@@ -153,6 +153,8 @@ progress::-moz-progress-bar { background: var(--blue-start); border-radius: 999p
 .welcome-card .button, .welcome-card button, .invitation button { justify-self: start; }
 .welcome-icon { display: grid; place-items: center; width: 44px; height: 44px; background: var(--logo-surface); color: var(--logo-ink); border-radius: .6rem; }
 .invitation { display: grid; gap: 1rem; padding: 1.25rem; }
+.invite-option { display: flex; align-items: center; gap: .5rem; }
+.invite-option input { appearance: auto; width: auto; min-height: auto; }
 @media (max-width: 760px) {
   .shell, .shell.collapsed { display: block; }
   .sidebar { display: none; }
