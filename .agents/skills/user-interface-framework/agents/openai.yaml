@@ -1,0 +1,4 @@
+interface:
+  display_name: "User Interface Framework"
+  short_description: "Choose, build and verify the right app UI"
+  default_prompt: "Use $user-interface-framework to choose the right UI framework for this app, build its interface and verify the result."
