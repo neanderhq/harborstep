@@ -3,7 +3,7 @@ import { change, sql } from '../lib/services.ts';
 import { seedTemplate } from '../lib/workflow.ts';
 
 export async function initializeTemplate() {
-  // Send the migration as one atomic SQL statement through the managed Neon API.
+  // Run the atomic migration before the first workspace read.
   await sql(await readFile(new URL('../db/001_harborstep.sql', import.meta.url), 'utf8'));
   await change(seedTemplate);
 }

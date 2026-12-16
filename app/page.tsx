@@ -13,6 +13,7 @@ const api = '/api/workspace';
 const home: View = { section: 'projects', project: '', task: '', invite: '' };
 const refreshInterval = 5_000;
 const snapshotLifetime = 10_000;
+const mutationTimeout = 20_000;
 const reconnecting = <p className="notice" role="status">Your work is temporarily unavailable. Reconnecting…</p>;
 
 function locationView(): View {
@@ -31,7 +32,8 @@ class RequestError extends Error {
 }
 
 async function request<T>(path = '', options?: RequestInit): Promise<T> {
-  const response = await fetch(api + path, { cache: 'no-store', ...options });
+  const deadline = options?.method === 'POST' ? AbortSignal.timeout(mutationTimeout) : undefined;
+  const response = await fetch(api + path, { cache: 'no-store', signal: deadline, ...options });
   if (response.status === 401 && !options?.method) {
     await response.text();
     throw new Error('signed-out');
@@ -532,7 +534,12 @@ export default function Home() {
       await operation();
       return true;
     } catch (failure) {
-      setError(message(failure));
+      if (failure instanceof DOMException && failure.name === 'TimeoutError') {
+        setRefreshAfterSave(true);
+        setError('Harborstep could not confirm the change. Check your workspace before retrying.');
+      } else {
+        setError(message(failure));
+      }
       return false;
     } finally {
       setPending(false);

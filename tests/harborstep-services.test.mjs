@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
+import { Pool } from 'pg';
 import { change, deliver, invitationDelivery, saveEvidence } from '../lib/services.ts';
 import { beginLogin, finishLogin, loginCallbackCookie, loginFailureTarget } from '../lib/identity.ts';
 import { apply, projectFor, queueReminders, reconcileReminder, snapshot, taskFor } from '../lib/workflow.ts';
@@ -20,7 +21,7 @@ const project = {
 
 function environment(t) {
   const values = {
-    HARBORSTEP_ORIGIN: appOrigin, DATABASE_URL: 'postgresql://fixture.neon.tech/test',
+    HARBORSTEP_ORIGIN: appOrigin, DATABASE_URL: 'postgresql://127.0.0.1:5432/test',
     HARBORSTEP_MAIL_FROM: 'Harborstep <mail@example.test>', RESEND_API_KEY: 'test',
     HARBORSTEP_SESSION_SECRET: 'fictional-local-test-key-long-enough', HARBORSTEP_OIDC_ISSUER: issuer,
     HARBORSTEP_OIDC_CLIENT_ID: 'client', HARBORSTEP_OIDC_CLIENT_SECRET: 'test',
@@ -52,20 +53,21 @@ function mailFixture(t, workspace, { beforeSave, afterSave, send, storage } = {}
       accepted.set(key, options.body);
       return Response.json({ id: key });
     }
-    if (storage && url !== 'https://api.neon.tech/sql') return storage(String(url), options);
-    assert.equal(url, 'https://api.neon.tech/sql');
-    const { query, params } = JSON.parse(options.body);
+    assert.ok(storage, 'An unexpected integration attempted to use fetch.');
+    return storage(String(url), options);
+  });
+  t.mock.method(Pool.prototype, 'query', async (query, params) => {
     if (query.startsWith('SELECT')) {
-      return Response.json({ rows: [{ revision: String(revision), data: JSON.stringify(state), leads: JSON.stringify([lead]) }] });
+      return { rows: [{ revision: String(revision), data: JSON.stringify(state), leads: JSON.stringify([lead]) }] };
     }
     const next = JSON.parse(params[0]);
     const failure = await beforeSave?.(next);
-    if (failure) return failure;
-    if (Number(params[1]) !== revision) return Response.json({ rows: [] });
+    if (failure) throw new Error('Fixture rejected the write.');
+    if (Number(params[1]) !== revision) return { rows: [] };
     state = next;
     revision++;
     await afterSave?.(next);
-    return Response.json({ rows: [{ id: '1' }] });
+    return { rows: [{ id: '1' }] };
   });
   return { accepted, requests, workspace: () => state };
 }
@@ -77,26 +79,24 @@ test('template initialization migrates before seeding and preserves edits on ret
   let revision = 0;
   const operations = [];
   let migrationAvailable = false;
-  t.mock.method(globalThis, 'fetch', async (url, options) => {
-    assert.equal(url, 'https://api.neon.tech/sql');
-    const { query, params } = JSON.parse(options.body);
+  t.mock.method(Pool.prototype, 'query', async (query, params) => {
     if (query === migration) {
       operations.push('migrate');
-      if (!migrationAvailable) return new Response(null, { status: 503 });
+      if (!migrationAvailable) throw new Error('Fixture rejected the migration.');
       workspace ??= { plans: [], projects: [], invites: [], mail: [] };
-      return Response.json({ rows: [] });
+      return { rows: [] };
     }
     assert.ok(workspace, 'Do not access workspace tables before migration.');
     if (query.startsWith('SELECT')) {
       operations.push('read');
-      return Response.json({ rows: [{ revision: String(revision), data: JSON.stringify(workspace), leads: '[]' }] });
+      return { rows: [{ revision: String(revision), data: JSON.stringify(workspace), leads: '[]' }] };
     }
     assert.match(query, /^UPDATE harborstep_workspace\b/);
     operations.push('seed');
     assert.equal(params[1], String(revision));
     workspace = JSON.parse(params[0]);
     revision++;
-    return Response.json({ rows: [{ id: '1' }] });
+    return { rows: [{ id: '1' }] };
   });
 
   await assert.rejects(initializeTemplate(), { status: 502 });

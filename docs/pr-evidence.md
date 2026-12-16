@@ -36,10 +36,15 @@ In each environment, start from the template initializer with a registered contr
 | `HARBORSTEP_PROBE_ENVIRONMENT` | `managed-preview` or `staging-publish` |
 | `HARBORSTEP_PROBE_SOURCE` | Operator-confirmed 40-character deployed app SHA |
 | `HARBORSTEP_PROBE_SOURCE_EVIDENCE` | Sanitized deployment record ID tying the origin to that SHA, using letters, digits, dots, underscores or hyphens |
+| `HARBORSTEP_PROBE_DEPLOYMENT_RECORD` | Local JSON record for the deployment identity, reviewed against the control plane before the run |
 | `HARBORSTEP_PROBE_ORIGIN` | Environment HTTPS origin |
 | `HARBORSTEP_PROBE_CEDAR_EMAIL`, `HARBORSTEP_PROBE_VALE_EMAIL` | Controlled contact addresses |
 
-The probe opens separate browser sessions. Operators complete ordinary managed sign-in, open real delivered invitation and reminder links in the correct probe browser, and trigger or observe the managed schedule. During the restart phase, use the deployment's supported runtime restart with the same revision, image and service bindings. Record the operation and deployment identity under a sanitized evidence ID. A fresh signed-out browser checks the entry screen and download denial. Fresh contact sessions then check the saved comment, file metadata and exact private bytes, plus download denial for the other contact.
+The probe opens separate browser sessions. Operators complete ordinary managed sign-in, open real delivered invitation and reminder links in the correct probe browser, and trigger or observe the managed schedule. Before the run, record the `id`, `deploymentId`, `origin`, `environment`, `source` and `imageDigest` from the reviewed deployment evidence. Use a full SHA-256 image digest prefixed with `sha256:`.
+
+During the restart phase, use the deployment's supported runtime restart with the same revision, image and service bindings. Prepare a local JSON record from the resulting control-plane operation with `id`, `operation` (`restart`), `status` (`succeeded`), UTC ISO timestamps `startedAt` and `finishedAt` with milliseconds, and `before` and `after` objects with the same deployment identity fields. The run checks that the operation falls between the saved-data checkpoint and the fresh sign-in. Missing or inconsistent evidence leaves the restart unverified. A fresh signed-out browser still checks the entry screen and download denial. Fresh contact sessions check the saved comment, file metadata, exact private bytes and other-contact denial.
+
+The collaboration probe leaves the dependent task open in the foreground while the new owner completes its prerequisite. It checks readiness in the same document and checks that the transferred task's lead-only note remains visible only to the lead.
 
 The probe checks the seeded baseline before creating run-prefixed records. It writes the run ID, declared source, origin, results and evidence IDs as JSON. Retain safe evidence with the PR. Invitation URLs, browser storage state, inbox data and credentials stay with operators. Record each skipped or interrupted journey as unverified and include a safe explanation and the next check. The probe's mail observations combine operator-confirmed inbox delivery with executable link and behavior checks.
 
@@ -56,22 +61,39 @@ that HTML and plain text use equivalent absolute action URLs for that environmen
 Review actual email-client rendering at 375 and 640 pixels with images disabled.
 Use long, Unicode and HTML-like fictional content where the sender accepts user
 content. Record the client, width, wrapping, link label, focus and touch target.
-Keep private links and inbox contents out of the PR. The probe requires sanitized
-evidence IDs for the first invitation, numbered replacement, reminder, identity
-inventory and each identity message kind. Record sign-in, verification and
-recovery as sending mail or sending none, plus any additional configured kinds.
-Record each width separately for messages that send mail. The probe also requires
+Keep private links and inbox contents out of the PR. Each local review record
+has `id`, `kind` (the probe check name), `sourceEvidence`, `deployment` (the
+same identity fields as above) and `type` (`inbox-capture`,
+`provider-template` or `provider-configuration`). For the identity inventory,
+include the full `inventory` string, for example
+`sign-in:none,verification:mail,recovery:mail`. A record for an individual
+identity kind includes its `disposition` (`mail` or `none`).
+
+For mail, add `sender`, `subject`, and the hexadecimal SHA-256 digests of the
+normalized absolute URLs as `htmlActionDigest` and `textActionDigest`.
+Application captures also include `project`, `recipient` and `actionOrigin`.
+For identity mail, record `recipientContextVerified` and
+`deploymentActionVerified` after review. The `clients` object has a record for
+each width keyed by `375` and `640`, with `id`, email client `name`, numeric
+`width`, and booleans `imagesDisabled`, `wraps`, `focus` and `touchTarget`.
+The probe records matching reviews as operator evidence.
+
+The probe also requires
 evidence for the first managed tick, retry and repeated tick. It checks that the
 already-open Overdue view shows both new owners, counts both tasks against both
 inboxes for each tick, and opens both actual reminder links.
-The Cedar probe waits for delivery of the first invitation, issues update 1,
-checks rejection of the superseded link, then redeems the replacement from the
-same signed-in contact session. The probe reports redemption separately from
-email-client and sender evidence.
+The Cedar probe waits for delivery of the first invitation, issues update 1 and
+checks rejection of the superseded link. It then opens the delivered replacement
+as the Vale contact in a separate browser and checks 403 and account switching.
+The intended contact redeems the replacement from the original Cedar session.
 
 For the separate Vale expiry check, retain the first delivered invitation and
 verify that its stored deadline has passed before issuing any replacement. In a
 disposable environment, the operator may move only this unredeemed invitation's
-stored deadline into the past. Record the setup under a sanitized evidence ID.
+stored deadline into the past. Prepare local JSON evidence with `id`,
+`sourceEvidence`, `project` (project ID), `recipient`, `inviteDigest` (the
+stored token digest), `current: true`, `redeemed: false`, and UTC ISO
+timestamps `expiresAt` and `capturedAt` with milliseconds. Capture that
+state immediately before testing the expired link.
 The intended signed-in contact must get a 410 and recovery instructions, then
 be able to accept the delivered update 1 in the same session.

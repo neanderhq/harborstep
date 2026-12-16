@@ -13,7 +13,7 @@ headless certification.
 | Binding | Contract |
 | --- | --- |
 | `HARBORSTEP_ORIGIN` | Public HTTPS origin without a path or trailing slash |
-| `DATABASE_URL` | Managed Neon PostgreSQL connection string used with the Neon HTTPS SQL endpoint |
+| `DATABASE_URL` | Provisioned PostgreSQL connection string. The app uses the standard PostgreSQL protocol and honors the connection's TLS settings. |
 | `HARBORSTEP_OIDC_ISSUER`, `HARBORSTEP_OIDC_CLIENT_ID`, `HARBORSTEP_OIDC_CLIENT_SECRET` | Dedicated managed OIDC client with discovery, authorization code + S256 PKCE, client-secret POST, and UserInfo exposing a stable `sub` and boolean `email_verified`. Register the exact origin plus `/api/workspace/auth/callback`. |
 | `HARBORSTEP_SESSION_SECRET` | Random server-only secret of at least 32 bytes for signed, expiring cookies |
 | `NEANDER_STORAGE_BUCKET` | Neander's private Google Cloud Storage bucket. The app uses short-lived credentials from the runtime workload identity and checks access before download. |
@@ -66,5 +66,10 @@ For template seed verification, run `node .neander/seed.mjs --initialize` with
 the isolated initializer database binding. It applies the schema and seeds the reusable pilot plan. It
 creates no login, lead, project, invitation or mail. Rerunning the seed preserves
 saved edits and deletions.
+
+To exercise the declared seed command against PostgreSQL in a disposable schema,
+set `HARBORSTEP_TEST_POSTGRES_URL` to a dedicated loopback database and run
+`node --test tests/template-postgres.test.mjs`. The test applies the migration
+and checks that seed retries preserve the initial plan and subsequent edits.
 
 Run source checks with `pnpm verify`. Prompted managed checks use `pnpm probe:staging` as described in [PR evidence](pr-evidence.md).

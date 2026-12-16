@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { createInterface } from 'node:readline/promises';
 import { chromium } from '@playwright/test';
-import { evidenceId, identityInventory, verifyFreshWorkspace, verifyReminderTick } from './staging-evidence.mjs';
+import { deploymentIdentity, evidenceId, identityInventory, verifyEmailRecord, verifyExpiredInvitation, verifyFreshWorkspace,
+  verifyReminderTick, verifyRestartOperation } from './staging-evidence.mjs';
 
 const environment = process.env.HARBORSTEP_PROBE_ENVIRONMENT;
 const source = process.env.HARBORSTEP_PROBE_SOURCE;
@@ -10,6 +12,7 @@ const origin = process.env.HARBORSTEP_PROBE_ORIGIN;
 const cedarEmail = process.env.HARBORSTEP_PROBE_CEDAR_EMAIL?.toLowerCase();
 const valeEmail = process.env.HARBORSTEP_PROBE_VALE_EMAIL?.toLowerCase();
 const sourceEvidence = process.env.HARBORSTEP_PROBE_SOURCE_EVIDENCE;
+const deploymentRecord = process.env.HARBORSTEP_PROBE_DEPLOYMENT_RECORD;
 if (!['managed-preview', 'staging-publish'].includes(environment) ||
     !/^[a-f0-9]{40}$/.test(source ?? '') || !/^[\w.-]{1,100}$/.test(sourceEvidence ?? '') || !cedarEmail || !valeEmail ||
     cedarEmail === valeEmail || !origin?.startsWith('https://') || new URL(origin).origin !== origin ||
@@ -27,13 +30,15 @@ const checks = {
   'app-first-invitation-email': 'unverified', 'app-replacement-invitation-email': 'unverified',
   'app-reminder-email': 'unverified', 'oidc-email-inventory': 'unverified',
   'replacement-invitation-redemption': 'unverified', 'expired-invitation-recovery': 'unverified',
-  'same-revision-restart': 'unverified',
+  'wrong-account-invitation': 'unverified', 'same-revision-restart': 'unverified',
+  'private-note-after-transfer': 'unverified', 'stationary-lead-readiness': 'unverified',
 };
 const emailEvidence = {};
 const reminderEvidence = {};
 const operationEvidence = {};
 let step = 'fresh-managed-entry';
 let browser;
+let deployment;
 const operator = createInterface({ input: process.stdin, output: process.stderr });
 
 async function cli(page, payload, status = 200) {
@@ -62,26 +67,36 @@ async function confirm(prompt) {
   assert.equal((await operator.question(prompt + ' Type yes to continue. ')).trim(), 'yes');
 }
 
-async function recordEmail(kind, description, rendered) {
-  const prefix = `For deployment ${sourceEvidence} at ${origin}, enter a sanitized evidence record ID for `;
-  const payload = evidenceId(await operator.question(prefix + description + '. '));
-  const client = {};
-  for (const width of rendered ? [375, 640] : []) {
-    client[width] = evidenceId(await operator.question(prefix + description +
-      ` in an actual email client at ${width}px with images disabled. Check wrapping, focus, and touch targets. `));
+async function readRecord(path) {
+  try {
+    return JSON.parse(await readFile(path, 'utf8'));
+  } catch {
+    throw new Error('The local evidence record could not be read.');
   }
-  emailEvidence[kind] = { payload, ...(rendered ? { client } : {}) };
-  checks[kind] = 'operator-evidence-recorded';
 }
 
-async function reminderTick(phase, instructions) {
+async function recordEmail(kind, description, rendered, context = {}) {
+  const path = await operator.question(`For ${sourceEvidence}, enter the local JSON review record path for ${description}, or leave blank if unavailable. `);
+  if (!deployment || !path.trim()) return;
+  const record = await readRecord(path.trim());
+  emailEvidence[kind] = verifyEmailRecord(record, {
+    kind, deployment: { id: sourceEvidence, ...deployment }, rendered, ...context,
+  });
+  checks[kind] = 'operator-evidence-recorded';
+  return record;
+}
+
+async function reminderTick(phase, reminderDate, instructions) {
   await confirm(instructions);
   verifyReminderTick(await operator.question('Enter the managed job HTTP status, failed attempts, and cumulative matching inbox counts ' +
-    'for Cedar task → Vale, Cedar task → Cedar, Vale task → Cedar, and Vale task → Vale, in that order, separated by spaces. '), phase);
-  reminderEvidence[phase] = evidenceId(await operator.question('Enter the sanitized evidence ID for this invocation and its inbox counts. '));
+    'for Cedar task → Vale, Cedar task → Cedar, Vale task → Cedar, and Vale task → Vale, in that order, separated by spaces. '),
+    phase, reminderDate, new Date().toISOString().slice(0, 10));
+  const evidence = evidenceId(await operator.question('Enter the sanitized evidence ID for this invocation and its inbox counts. '));
+  assert.ok(!Object.values(reminderEvidence).includes(evidence), 'Record distinct evidence for each managed invocation.');
+  reminderEvidence[phase] = evidence;
 }
 
-async function contact(name, address, project, { superseded = false, replaceExpired } = {}) {
+async function contact(name, address, project, { superseded = false, replaceExpired, wrongAccount } = {}) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   page.setDefaultTimeout(15000);
   await page.goto(origin);
@@ -92,8 +107,16 @@ async function contact(name, address, project, { superseded = false, replaceExpi
   assert.equal(result.actor.email, address);
   const invitation = page.getByRole('region', { name: 'Project invitation' });
   const accept = invitation.getByRole('button', { name: 'Accept invitation', exact: true });
-  if (replaceExpired) operationEvidence.expiry = evidenceId(await operator.question(
-    `Enter the sanitized record ID proving the delivered invitation for ${project.name} in ${sourceEvidence} has passed its actual deadline and is still the current, unredeemed link. In an isolated test workspace, age only this invitation's stored deadline if needed. `));
+  if (replaceExpired) {
+    const token = new URL(page.url()).searchParams.get('invite');
+    assert.ok(token);
+    const record = await readRecord(await operator.question(
+      `Enter the local JSON record path for the current unredeemed invitation for ${project.name} after its deadline. In an isolated test workspace, age only this invitation's stored deadline if needed. `));
+    operationEvidence.expiry = verifyExpiredInvitation(record, {
+      sourceEvidence, project: project.id, recipient: address,
+      inviteDigest: createHash('sha256').update(token).digest('hex'), observedAt: Date.now(),
+    });
+  }
   if (superseded || replaceExpired) {
     const [rejected] = await Promise.all([
       page.waitForResponse(response => response.url() === api && response.request().method() === 'POST'),
@@ -108,6 +131,36 @@ async function contact(name, address, project, { superseded = false, replaceExpi
     await confirm(`In the same browser, open the delivered invitation marked update 1 for ${project.name}. Confirm its recipient and project match the first email.`);
     assert.equal(new URL(page.url()).origin, origin);
   }
+  if (wrongAccount) {
+    const redemptionStep = step;
+    step = 'wrong-account-invitation';
+    const inviteAddress = page.url();
+    assert.ok(new URL(inviteAddress).searchParams.get('invite'));
+    const other = await browser.newPage();
+    try {
+      await other.goto(inviteAddress);
+      await confirm(`In the new browser, sign in as ${wrongAccount} on the delivered invitation.`);
+      await other.waitForURL(url => url.href === inviteAddress);
+      assert.equal((await (await get(other)).json()).actor.email, wrongAccount);
+      const panel = other.getByRole('region', { name: 'Project invitation' });
+      const [denied] = await Promise.all([
+        other.waitForResponse(response => response.url() === api && response.request().method() === 'POST'),
+        panel.getByRole('button', { name: 'Accept invitation', exact: true }).click(),
+      ]);
+      assert.equal(denied.status(), 403);
+      await panel.getByRole('alert').filter({ hasText: /switch accounts/i }).waitFor();
+      await get(other, '/projects/' + project.id, 404);
+      await panel.getByRole('button', { name: 'Switch account', exact: true }).click();
+      await confirm(`Complete account switching as ${address} in the same browser.`);
+      await other.waitForURL(url => url.href === inviteAddress);
+      assert.equal((await (await get(other)).json()).actor.email, address);
+      await panel.getByRole('button', { name: 'Accept invitation', exact: true }).waitFor();
+    } finally {
+      await other.close();
+    }
+    checks[step] = 'passed';
+    step = redemptionStep;
+  }
   await accept.click({ timeout: 8000 });
   await page.waitForURL(url => url.origin === origin && url.searchParams.get('project') === project.id);
   await page.getByRole('heading', { name: project.name, exact: true }).waitFor();
@@ -116,6 +169,15 @@ async function contact(name, address, project, { superseded = false, replaceExpi
 }
 
 try {
+  if (deploymentRecord) {
+    try {
+      const evidence = await readRecord(deploymentRecord);
+      assert.equal(evidence.id, sourceEvidence);
+      deployment = deploymentIdentity(evidence, { source, origin, environment });
+    } catch {
+      process.stderr.write('The local deployment record could not be matched to this run.\n');
+    }
+  }
   browser = await chromium.launch({ headless: false });
   const lead = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   lead.setDefaultTimeout(15000);
@@ -199,7 +261,7 @@ try {
   await confirm(`Wait for the first invitation for ${cedar.name} in the designated Cedar inbox. Keep it available to test its superseded link.`);
   const replacement = await cli(lead, { action: 'invite', project: cedar.id, email: cedarEmail });
   assert.ok(['queued', 'accepted'].includes(replacement.delivery));
-  const cedarContact = await contact('Cedar Tools', cedarEmail, cedar, { superseded: true });
+  const cedarContact = await contact('Cedar Tools', cedarEmail, cedar, { superseded: true, wrongAccount: valeEmail });
   checks[step] = 'passed';
   step = 'expired-invitation-recovery';
   await cli(lead, { action: 'invite', project: vale.id, email: valeEmail });
@@ -293,6 +355,10 @@ try {
   assert.equal(cedarActor.email, cedarEmail);
   const beforeBytes = await (await get(lead, sharedPath)).body();
   assert.deepEqual(beforeBytes, Buffer.from('Fictional approval evidence.'));
+  const note = run + ' lead-only approval note';
+  await cli(lead, { action: 'comment', project: cedar.id, task: approval.id, text: note, visibility: 'lead' });
+  assert.equal((await readProject(lead, cedar)).tasks.find(task => task.id === approval.id)
+    .comments.find(comment => comment.text === note)?.visibility, 'lead');
   checks[step] = 'passed';
 
   step = 'same-revision-restart';
@@ -309,8 +375,17 @@ try {
   };
   const beforeRestart = await approvalDetails(cedarContact);
   await get(valeContact, sharedPath, 404);
-  operationEvidence.restart = evidenceId(await operator.question(
-    `Restart the deployment at ${origin} through its supported runtime path, retaining source ${source}, its image and service bindings. After it becomes ready, enter the sanitized operation record ID showing that restart and matching deployment identity (${sourceEvidence}). `));
+  const checkpoint = Date.now();
+  const restartRecord = await operator.question(
+    `Restart the deployment through its supported runtime path after ${new Date(checkpoint).toISOString()}. Enter the local JSON record path from the control plane once the deployment is ready, or leave blank if unavailable. `);
+  let restartId;
+  if (deployment && restartRecord.trim()) {
+    try {
+      restartId = verifyRestartOperation(await readRecord(restartRecord.trim()), deployment, checkpoint, Date.now());
+    } catch {
+      process.stderr.write('Restart evidence is missing, stale or inconsistent with the deployment.\n');
+    }
+  }
   const freshCedar = await browser.newPage();
   const freshVale = await browser.newPage();
   try {
@@ -336,7 +411,10 @@ try {
     await freshCedar.close();
     await freshVale.close();
   }
-  checks[step] = 'passed';
+  if (restartId) {
+    operationEvidence.restart = restartId;
+    checks[step] = 'operator-evidence-recorded';
+  }
 
   step = 'scheduled-reminders';
   // Transfer the overdue task away from the former owner before the managed tick.
@@ -378,11 +456,31 @@ try {
   }
   await get(cedarContact, sharedPath, 404);
   await get(valeContact, otherPath, 404);
+  step = 'private-note-after-transfer';
+  const taskAddress = origin + '/?project=' + cedar.id + '&task=' + approval.id;
+  await lead.goto(taskAddress);
+  await lead.getByText(note, { exact: true }).waitFor();
+  assert.equal((await readProject(lead, cedar)).tasks.find(task => task.id === approval.id)
+    .comments.find(comment => comment.text === note)?.visibility, 'lead');
+  await cedarContact.goto(taskAddress);
+  await cedarContact.getByText('This task is unavailable.', { exact: true }).waitFor();
+  assert.equal((await readProject(cedarContact, cedar)).tasks.some(task => task.id === approval.id), false);
+  await currentOwner.goto(taskAddress);
+  await currentOwner.getByText(comment, { exact: true }).waitFor();
+  for (const page of [cedarContact, currentOwner]) {
+    const visible = (await readProject(page, cedar)).tasks;
+    assert.equal(visible.some(task => task.comments.some(entry => entry.text === note)), false);
+    assert.equal(await page.getByText(note, { exact: true }).count(), 0);
+  }
+  checks[step] = 'passed';
+  step = 'scheduled-reminders';
+  await currentOwner.goto(origin + '/?project=' + cedar.id);
+  const reminderDate = new Date().toISOString().slice(0, 10);
   await confirm('Confirm both task reminders have zero matching deliveries to either inbox and keep the three invocations on the same UTC date.');
-  await reminderTick('initial', 'Use the staging provider’s failure control to temporarily reject only the reminder for the Cedar task to Vale ' +
+  await reminderTick('initial', reminderDate, 'Use the staging provider’s failure control to temporarily reject only the reminder for the Cedar task to Vale ' +
     'before acceptance. Run the managed scheduler and wait for the unaffected Vale task reminder to reach Cedar.');
-  await reminderTick('retry', 'Restore delivery to Vale, let the managed scheduler retry, and wait for the Cedar task reminder to reach Vale.');
-  await reminderTick('repeat', 'Run the managed tick again and check both controlled inboxes for duplicate deliveries.');
+  await reminderTick('retry', reminderDate, 'Restore delivery to Vale, let the managed scheduler retry, and wait for the Cedar task reminder to reach Vale.');
+  await reminderTick('repeat', reminderDate, 'Run the managed tick again and check both controlled inboxes for duplicate deliveries.');
   await confirm('Open the delivered reminders in the corresponding Vale-for-Cedar and Cedar-for-Vale browsers.');
   const reminder = new URL(currentOwner.url());
   assert.equal(reminder.origin, origin);
@@ -394,18 +492,42 @@ try {
   assert.equal(otherReminder.searchParams.get('project'), vale.id);
   assert.equal(otherReminder.searchParams.get('task'), otherTask.id);
   assert.equal((await readProject(otherOwner, vale)).tasks[0].id, otherTask.id);
-  checks[step] = 'passed';
+  checks[step] = 'operator-evidence-recorded';
 
-  step = 'go-live';
-  await lead.goto(origin + '/?project=' + cedar.id + '&task=' + review.id);
-  await lead.locator('button:disabled').filter({ hasText: 'Mark complete' }).waitFor();
-  await currentOwner.bringToFront();
-  await currentOwner.getByRole('button', { name: 'Mark complete' }).click();
-  await currentOwner.getByText('Saved.', { exact: true }).waitFor();
+  step = 'stationary-lead-readiness';
+  const reviewAddress = origin + '/?project=' + cedar.id + '&task=' + review.id;
+  await lead.goto(reviewAddress);
   await lead.bringToFront();
-  await lead.getByRole('button', { name: 'All tasks' }).click();
-  await lead.getByRole('button', { name: /Internal readiness review/ }).click();
-  await lead.getByRole('button', { name: 'Mark complete' }).click();
+  const completion = lead.getByRole('region', { name: review.title, exact: true })
+    .getByRole('button', { name: 'Mark complete', exact: true });
+  await completion.and(lead.locator(':disabled')).waitFor();
+  const leadDocument = randomUUID();
+  const foregrounded = await lead.evaluate(id => {
+    window.harborstepProbeDocument = id;
+    window.harborstepProbeFocusChanges = 0;
+    for (const event of ['focus', 'blur', 'popstate']) {
+      window.addEventListener(event, () => { window.harborstepProbeFocusChanges++; });
+    }
+    return document.hasFocus() && !document.hidden;
+  }, leadDocument);
+  assert.equal(foregrounded, true);
+  // Activate the contact's control in its document without foregrounding it.
+  const contactComplete = currentOwner.getByRole('region', { name: approval.title, exact: true })
+    .getByRole('button', { name: 'Mark complete', exact: true });
+  await contactComplete.and(currentOwner.locator(':enabled')).waitFor();
+  const [completed] = await Promise.all([
+    currentOwner.waitForResponse(response => response.url() === api && response.request().method() === 'POST'),
+    contactComplete.evaluate(button => button.click()),
+  ]);
+  assert.equal(completed.status(), 200);
+  await currentOwner.getByText('Saved.', { exact: true }).waitFor();
+  await completion.and(lead.locator(':enabled')).waitFor();
+  assert.equal(lead.url(), reviewAddress);
+  assert.deepEqual(await lead.evaluate(() => [window.harborstepProbeDocument, window.harborstepProbeFocusChanges]),
+    [leadDocument, 0]);
+  checks[step] = 'passed';
+  step = 'go-live';
+  await completion.click();
   await lead.getByText('Saved.', { exact: true }).waitFor();
   await lead.getByRole('button', { name: 'Mark go-live' }).click();
   await lead.getByText('Live', { exact: true }).waitFor();
@@ -424,23 +546,20 @@ try {
   checks[step] = 'passed';
 
   step = 'app-first-invitation-email';
-  await recordEmail(step, 'the first Harborstep invitation capture with the managed sender, recipient, project, subject and matching absolute HTML and text links', true);
+  await recordEmail(step, 'the first Harborstep invitation capture', true, { project: cedar.name, recipient: cedarEmail });
   step = 'app-replacement-invitation-email';
-  await recordEmail(step, 'the numbered replacement Harborstep invitation capture with the managed sender, recipient, project, subject and matching absolute HTML and text links', true);
+  await recordEmail(step, 'the numbered replacement Harborstep invitation capture', true, { project: cedar.name, recipient: cedarEmail });
   step = 'app-reminder-email';
-  await recordEmail(step, 'the Harborstep due-task reminder capture with the managed sender, current recipient, project, subject and matching absolute HTML and text links', true);
+  await recordEmail(step, 'the Harborstep due-task reminder capture', true, { project: cedar.name, recipient: valeEmail });
   step = 'oidc-email-inventory';
-  const identityKinds = identityInventory(await operator.question(
-    'Enter all configured identity message kinds with dispositions, including sign-in, verification and recovery (for example sign-in:none,verification:mail,recovery:mail). ',
-  ));
-  await recordEmail(step, 'the configured identity message inventory', false);
-  for (const [kind, disposition] of identityKinds) {
+  const inventory = await recordEmail(step, 'the configured identity message inventory', false);
+  for (const [kind, disposition] of inventory ? identityInventory(inventory.inventory) : []) {
     step = 'oidc-message-' + kind;
     checks[step] = 'unverified';
     const sendsMail = disposition === 'mail';
     await recordEmail(step, sendsMail ? `the managed identity ${kind} capture or reviewed template with matching absolute HTML and text links` :
-      `the provider record confirming that ${kind} sends no mail`, sendsMail);
-    emailEvidence[step].disposition = disposition;
+      `the provider record confirming that ${kind} sends no mail`, sendsMail, { disposition });
+    if (emailEvidence[step]) emailEvidence[step].disposition = disposition;
   }
 } catch {
   checks[step] = 'failed';

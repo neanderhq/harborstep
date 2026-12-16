@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
+import { Pool } from 'pg';
 import { AppError, currentRecipient, date, deferMail, digest, id, mailCutoff, pendingMail, projectFor, taskFor } from './workflow.ts';
 import type { Actor, Lead, Mail, Owner, Workspace } from './workflow.ts';
 
 const integrationTimeout = 12_000;
+let pool: Pool | undefined;
 
 export function setting(name: string) {
   const value = process.env[name];
@@ -31,19 +33,23 @@ export function integration<T>(url: string | URL, options: RequestInit = {}) {
 
 export async function sql(query: string, params: unknown[] = []) {
   const connection = setting('DATABASE_URL');
-  const database = new URL(connection);
-  if (database.protocol !== 'postgresql:' || !database.hostname.endsWith('.neon.tech')) {
-    throw new AppError(503, 'Harborstep requires a managed Neon connection.');
+  if (!pool) {
+    const database = URL.parse(connection);
+    if (!database?.hostname || !['postgresql:', 'postgres:'].includes(database.protocol)) {
+      throw new AppError(503, 'Harborstep requires a PostgreSQL connection.');
+    }
+    pool = new Pool({
+      connectionString: connection, max: 5, allowExitOnIdle: true,
+      connectionTimeoutMillis: integrationTimeout, statement_timeout: integrationTimeout,
+    });
+    // A provider disconnect on an idle client is handled when the pool replaces it.
+    pool.on('error', () => {});
   }
-  const region = database.hostname.split('.').slice(1).join('.');
-  return integration<{ rows: Record<string, string>[] }>(`https://api.${region}/sql`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json', 'Neon-Connection-String': connection,
-      'Neon-Raw-Text-Output': 'true', 'Neon-Array-Mode': 'false',
-    },
-    body: JSON.stringify({ query, params }),
-  });
+  try {
+    return await pool.query<Record<string, string>>(query, params);
+  } catch {
+    throw new AppError(502, 'A connected service is unavailable. Try again.');
+  }
 }
 
 export async function read() {
