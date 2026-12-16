@@ -1,8 +1,9 @@
 {
   "slug": "harborstep",
   "name": "Harborstep",
-  "lifecycle": "in_development",
+  "lifecycle": "clone_lab",
   "initialRepositoryVisibility": "private",
   "deliveryAccepted": false,
-  "publicReleaseApproved": false
+  "publicReleaseApproved": true,
+  "acceptanceReference": "docs/source-release.md"
 }
