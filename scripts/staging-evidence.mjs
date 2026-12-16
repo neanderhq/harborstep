@@ -79,6 +79,12 @@ export function verifyEmailRecord(record, { kind, deployment, rendered, project,
   assert.ok(['inbox-capture', 'provider-template'].includes(record.type));
   assert.match(record.sender, /\S/);
   assert.match(record.subject, /\S/);
+  for (const format of ['text/html', 'text/plain']) {
+    const body = record.bodies?.[format];
+    assert.equal(body?.present, true, `The reviewed message requires a ${format} body.`);
+    assert.equal(body.brand, 'Harborstep', `The ${format} body must identify Harborstep.`);
+    if (project) assert.equal(body.project, project, `The ${format} body must identify the intended project.`);
+  }
   if (project) {
     assert.equal(record.type, 'inbox-capture');
     assert.equal(record.project, project);

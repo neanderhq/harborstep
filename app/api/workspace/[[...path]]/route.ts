@@ -146,7 +146,7 @@ export async function POST(request: NextRequest, { params }: Context) {
       return { value: apply(state, actor, input, leads), lead: actor.lead };
     });
     if (result.lead && ['launch', 'sample', 'invite'].includes(String(input.action))) {
-      await registerSchedule();
+      after(registerSchedule);
     }
     if (input.action === 'invite' && result.value) {
       try {

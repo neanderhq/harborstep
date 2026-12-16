@@ -149,8 +149,8 @@ export function snapshot(state: Workspace, actor: Actor, leads: Lead[], now = ne
       ])] : [],
       contactNames: actor.lead ? (project.contactNames ?? {}) : {},
       failedInvitations: actor.lead ? state.mail.filter(mail =>
-        mail.kind === 'invitation' && mail.project === project.id && !mail.sent && !mail.superseded &&
-        (mail.created < mailCutoff(now) || invitationHandoffUnconfirmed(mail)) &&
+        mail.kind === 'invitation' && mail.project === project.id &&
+        ['unconfirmed', 'expired'].includes(invitationStatus(mail, now)) &&
         !Object.hasOwn(project.contacts, mail.to),
       ).map(mail => mail.to) : [],
       tasks: project.tasks.filter(task => actor.lead || (task.owner === 'customer' && task.assignee === actor.email))
@@ -310,12 +310,20 @@ export function redeem(state: Workspace, actor: Actor, token: string, now = new 
   return project.id;
 }
 
-export function invitationHandoffUnconfirmed(mail: Mail) {
-  return Boolean(mail.invitationAttemptedAt || (mail.payload && mail.mailProvider !== 'ses'));
+export function invitationSendFenced(mail: Mail) {
+  return Boolean(mail.invitationAttemptedAt || mail.reminderHandoff || (mail.payload && mail.mailProvider !== 'ses'));
 }
 
 function activeMailHandoff(mail: Mail, now: Date) {
   return Boolean(mail.reminderHandoff && mail.reminderHandoff.expires > now.toISOString());
+}
+
+export function invitationStatus(mail: Mail | undefined, now: Date) {
+  if (!mail || mail.superseded) return 'superseded';
+  if (mail.sent) return 'accepted';
+  if (activeMailHandoff(mail, now)) return 'queued';
+  if (invitationSendFenced(mail)) return 'unconfirmed';
+  return mail.created < mailCutoff(now) ? 'expired' : 'queued';
 }
 
 export function unconfirmedReminders(state: Workspace, now = new Date()) {

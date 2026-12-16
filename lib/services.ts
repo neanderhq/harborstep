@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { Pool } from 'pg';
 import { SESv2Client, SendEmailCommand } from '@aws-sdk/client-sesv2';
-import { AppError, currentRecipient, date, deferMail, digest, id, invitationHandoffUnconfirmed, mailCutoff, pendingMail, projectFor, taskFor } from './workflow.ts';
+import { AppError, currentRecipient, date, deferMail, digest, id, invitationSendFenced, invitationStatus, mailCutoff, pendingMail, projectFor, taskFor } from './workflow.ts';
 import type { Actor, Lead, Mail, Owner, Workspace } from './workflow.ts';
 
 const integrationTimeout = 12_000;
@@ -112,7 +112,7 @@ function eligibleReminder(mail: Mail, state: Workspace, leads: Lead[], now: Date
 function deliverableMail(mail: Mail, state: Workspace, leads: Lead[], now: Date) {
   return pendingMail(mail, mailCutoff(now)) && !mail.superseded &&
     (mail.kind === 'invitation'
-      ? !invitationHandoffUnconfirmed(mail) &&
+      ? !invitationSendFenced(mail) &&
         state.invites.some(invite => invite.project === mail.project && invite.email === mail.to &&
           !invite.redeemed && invite.expires > now.toISOString() && mail.token && invite.digest === digest(mail.token))
       : !mail.reminderAttemptedAt && (!mail.payload || mail.mailProvider === 'ses' || !mail.reminderHandoff) &&
@@ -230,7 +230,8 @@ export async function deliver(batchSize = 20, messageId?: string) {
     if (messageId && mail.id !== messageId) continue;
     if (deliverableMail(mail, latest.state, latest.leads, checkedAt)) {
       if (!attempted.has(mail.id)) remaining++;
-    } else if (!mail.sent && (mail.reminderAttemptedAt || mail.invitationAttemptedAt)) {
+    } else if (mail.kind === 'invitation' ? invitationStatus(mail, checkedAt) === 'unconfirmed' :
+      !mail.sent && mail.reminderAttemptedAt) {
       unconfirmed++;
     }
   }
@@ -241,10 +242,7 @@ export async function invitationDelivery(messageId: string) {
   await deliver(1, messageId);
   const { state } = await read();
   const mail = state.mail.find(item => item.id === messageId);
-  if (!mail || mail.superseded) return 'superseded';
-  if (mail.sent) return 'accepted';
-  if (invitationHandoffUnconfirmed(mail)) return 'unconfirmed';
-  return mail.created < mailCutoff(new Date()) ? 'expired' : 'queued';
+  return invitationStatus(mail, new Date());
 }
 
 let storageToken: { value: string; expires: number } | undefined;

@@ -10,7 +10,7 @@ import { destination, redeemSignInLink, sendSignInLink, session, sessionValue } 
 import { readSignInLink } from '../lib/sign-in-link.ts';
 import { ensureReminderSchedule, runReminders, schedulerAuthorization } from '../lib/reminders.ts';
 import { handler } from '../lambda/reminders.mjs';
-import { apply, digest, projectFor, queueReminders, reconcileReminder, snapshot, taskFor } from '../lib/workflow.ts';
+import { apply, digest, projectFor, queueReminders, reconcileReminder, seedTemplate, snapshot, taskFor } from '../lib/workflow.ts';
 
 const appOrigin = 'https://harborstep.example.test';
 const identityOrigin = 'https://identitytoolkit.googleapis.com';
@@ -635,15 +635,38 @@ for (const kind of ['legacy payload', 'SES timeout']) {
     const [mail] = state.mail;
     const token = mail.token;
     if (kind === 'legacy payload') mail.payload = '{"historical":true}';
+    const atProvider = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    let originalRequests = 0;
     const fixture = mailFixture(t, state, {
-      send(payload) {
+      async send(payload) {
         if (kind === 'SES timeout' && payload.text.includes('invite=' + token)) {
+          assert.equal(++originalRequests, 1);
+          atProvider.resolve();
+          await release.promise;
           throw new DOMException('Fixture request timed out', 'TimeoutError');
         }
       },
     });
     const { call } = await workspaceRoute();
-    const response = await invitationDelivery(original);
+    const sending = invitationDelivery(original);
+    if (kind === 'SES timeout') {
+      try {
+        await Promise.race([atProvider.promise, sending.then(() => assert.fail('Invitation did not reach SES'))]);
+        const active = await call('projects/project', { actor: lead });
+        assert.equal(active.status, 200);
+        assert.deepEqual((await active.json()).failedInvitations, []);
+        const retry = await change((workspace, leads) => apply(workspace, lead, { ...invite, inviteKey: 'first' }, leads));
+        assert.equal(retry, original);
+        assert.equal(await invitationDelivery(retry), 'queued');
+        assert.deepEqual(fixture.requests.map(request => request.key), [original]);
+        assert.equal(fixture.workspace().mail[0].token, token);
+      } finally {
+        release.resolve();
+        await sending;
+      }
+    }
+    const response = await sending;
     assert.equal(response, 'unconfirmed');
     const leadSnapshot = await call('projects/project', { actor: lead });
     assert.equal(leadSnapshot.status, 200);
@@ -844,6 +867,7 @@ test('publisher claim requires a verified managed tenant account and signs a dis
   let roster = [];
   let mail = 0;
   let slow = false;
+  let continueUrl = appOrigin + '/?project=fixture&signin=link';
   let publisherExchanges = 0;
   let claimsWritten = 0;
   const fixtureState = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
@@ -876,7 +900,8 @@ test('publisher claim requires a verified managed tenant account and signs a dis
     if (url.pathname.endsWith(':sendOobCode')) {
       assert.equal(payload.email, publisher);
       assert.equal(payload.requestType, 'EMAIL_SIGNIN');
-      assert.equal(payload.continueUrl, appOrigin + '/?project=fixture&signin=link');
+      assert.equal(payload.continueUrl, continueUrl);
+      if (slow) t.mock.timers.tick(7_000);
       mail++;
       return Response.json({});
     }
@@ -912,8 +937,17 @@ test('publisher claim requires a verified managed tenant account and signs a dis
   assert.deepEqual(roster, []);
   const { call } = await workspaceRoute();
   slow = true;
-  const started = Date.now();
   const query = '?project=project&task=task';
+  continueUrl = appOrigin + '/' + query + '&signin=link';
+  const linkStarted = Date.now();
+  const link = await call('auth/link', { query, data: { email: publisher } });
+  assert.equal(link.status, 200);
+  assert.deepEqual(await link.json(), { accepted: true });
+  assert.equal(Date.now() - linkStarted, 24_000);
+  assert.equal(mail, 2);
+  assert.deepEqual(roster, []);
+
+  const started = Date.now();
   const response = await call('auth/redeem', { query, data: { email: publisher, code: 'first-publisher-code' } });
   assert.equal(Date.now() - started, 31_000);
   assert.equal(response.status, 200);
@@ -1085,6 +1119,69 @@ test('lead redemption establishes the original session before Scheduler and a la
   assert.ok(fixture.workspace().reminderSchedule?.arn);
   assert.equal(schedules, 2);
   assert.equal(exchanges, 1);
+});
+
+test('launch and invitation retries finish while a failed schedule registration can recover after the response', async t => {
+  const state = { plans: [], projects: [], invites: [], mail: [] };
+  seedTemplate(state);
+  const fixture = mailFixture(t, state);
+  let schedules = 0;
+  const schedulerStarted = Promise.withResolvers();
+  const schedulerRelease = Promise.withResolvers();
+  t.mock.method(SchedulerClient.prototype, 'send', async command => {
+    assert.ok(command instanceof CreateScheduleCommand);
+    if (++schedules === 1) {
+      schedulerStarted.resolve();
+      await schedulerRelease.promise;
+      throw new DOMException('Scheduler fixture timed out', 'TimeoutError');
+    }
+    return { ScheduleArn: 'arn:aws:scheduler:us-east-1:123456789012:schedule/fixture/' + command.input.Name };
+  });
+  const { call, afterTasks } = await workspaceRoute();
+  const deadline = Promise.withResolvers();
+  const timer = setTimeout(() => deadline.reject(new Error('A mutation waited for Scheduler.')), 5_000);
+  const submit = async data => {
+    const response = await Promise.race([call('', { actor: lead, data }), deadline.promise]);
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const launch = { action: 'launch', name: 'Cedar launch', customer: 'Cedar Tools', plan: state.plans[0].id, launchKey: 'launch-one' };
+  const registrations = [];
+  try {
+    const { result: projectId } = await Promise.race([
+      submit(launch), schedulerStarted.promise.then(() => assert.fail('Scheduler started before the launch response')),
+    ]);
+    assert.equal(projectId, fixture.workspace().projects[0].id);
+    assert.equal(afterTasks.length, 1);
+    const registration = afterTasks.shift()();
+    registrations.push(registration);
+    await Promise.race([schedulerStarted.promise, registration.then(() => assert.fail('Scheduler did not start'))]);
+    const opened = await call('projects/' + projectId, { actor: lead });
+    assert.equal(opened.status, 200);
+    assert.equal((await opened.json()).name, launch.name);
+    assert.deepEqual(await submit(launch), { result: projectId });
+    const invite = { action: 'invite', project: projectId, email: current, inviteKey: 'invite-one' };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      assert.deepEqual(await submit(invite), { delivery: 'accepted' });
+    }
+    assert.equal(fixture.workspace().projects.length, 1);
+    assert.equal(fixture.workspace().invites.length, 1);
+    assert.equal(fixture.requests.length, 1);
+    assert.equal(fixture.accepted.size, 1);
+    assert.equal(afterTasks.length, 3);
+    registrations.push(...afterTasks.splice(0).map(register => register()));
+    assert.equal(schedules, 1);
+  } finally {
+    clearTimeout(timer);
+    schedulerRelease.resolve();
+    await Promise.all(registrations);
+  }
+  assert.equal(fixture.workspace().reminderSchedule, undefined);
+  assert.equal((await call('', { actor: lead })).status, 200);
+  assert.equal(afterTasks.length, 1);
+  await afterTasks.shift()();
+  assert.ok(fixture.workspace().reminderSchedule?.arn);
+  assert.equal(schedules, 2);
 });
 
 test('managed schedule retries confirmed rejections and skips completed or reassigned work', async t => {

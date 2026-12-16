@@ -46,7 +46,7 @@ function launch(state) {
   return state.projects[0];
 }
 
-async function session(t, state, actor, { phone = false, loseLaunch = false, loseInvite = false, loseUpload = false, loseAction, failSnapshot, onSnapshot, onUpload, onAuthRedeem } = {}) {
+async function session(t, state, actor, { phone = false, loseLaunch = false, loseInvite = false, loseUpload = false, loseAction, failSnapshot, onSnapshot, onUpload, onAuthLink, onAuthRedeem } = {}) {
   const context = await browser.newContext({
     viewport: phone ? { width: 375, height: 812 } : { width: 1440, height: 900 },
   });
@@ -54,6 +54,14 @@ async function session(t, state, actor, { phone = false, loseLaunch = false, los
   await context.route(/\/api\/workspace(?:[/?]|$)/, async route => {
     const request = route.request();
     const url = new URL(request.url());
+    if (url.pathname.endsWith('/auth/link') && onAuthLink) {
+      await onAuthLink(request.postDataJSON(), url.search);
+      return route.fulfill({ json: { accepted: true } });
+    }
+    if (url.pathname.endsWith('/auth/redeem') && onAuthRedeem) {
+      actor = await onAuthRedeem(request.postDataJSON(), url.search);
+      return route.fulfill({ json: { destination: origin + '/' + url.search } });
+    }
     try {
       if (url.pathname.endsWith('/auth/logout')) {
         actor = undefined;
@@ -64,10 +72,6 @@ async function session(t, state, actor, { phone = false, loseLaunch = false, los
         url.pathname = '/';
         url.searchParams.delete('switch');
         return await route.fulfill({ status: 303, headers: { location: url.href } });
-      }
-      if (url.pathname.endsWith('/auth/redeem') && onAuthRedeem) {
-        actor = await onAuthRedeem(request.postDataJSON(), url.search);
-        return await route.fulfill({ json: { destination: origin + '/' + url.search } });
       }
       if (!actor) return await route.fulfill({ status: 401, json: {} });
       if (url.pathname.startsWith('/api/workspace/evidence/')) {
@@ -519,17 +523,7 @@ test('a signed-out contact gets recovery guidance on an expired invitation and c
   assert.equal(exchanges, 1);
 });
 
-test('managed redemption can finish after the ordinary mutation deadline', async t => {
-  const state = workspace();
-  const project = launch(state);
-  const query = '?project=' + project.id + '&task=' + project.tasks[1].id;
-  let exchanges = 0;
-  const page = await session(t, state, undefined, { onAuthRedeem(data, destination) {
-    assert.deepEqual(data, { email: lead.email, code: 'publisher-code' });
-    assert.equal(destination, query);
-    exchanges++;
-    return lead;
-  } });
+async function controlRequestClock(page) {
   await page.clock.install();
   // Use the controllable page clock for fetch timeouts in this journey.
   await page.addInitScript(() => {
@@ -539,11 +533,22 @@ test('managed redemption can finish after the ordinary mutation deadline', async
       return controller.signal;
     };
   });
+}
+
+test('managed redemption can finish after the ordinary mutation deadline', async t => {
+  const state = workspace();
+  const project = launch(state);
+  const query = '?project=' + project.id + '&task=' + project.tasks[1].id;
+  let exchanges = 0;
   const release = Promise.withResolvers();
-  await page.route('**/api/workspace/auth/redeem?*', async route => {
+  const page = await session(t, state, undefined, { async onAuthRedeem(data, destination) {
+    assert.deepEqual(data, { email: lead.email, code: 'publisher-code' });
+    assert.equal(destination, query);
+    exchanges++;
     await release.promise;
-    await route.fallback().catch(() => {});
-  }, { times: 1 });
+    return lead;
+  } });
+  await controlRequestClock(page);
   const address = origin + '/' + query;
   try {
     await page.goto(address + '&oobCode=publisher-code');
@@ -558,6 +563,37 @@ test('managed redemption can finish after the ordinary mutation deadline', async
     await expect(page).toHaveURL(address);
     await expect(page.getByRole('heading', { name: 'Lead review', exact: true })).toBeVisible();
     assert.equal(exchanges, 1);
+  } finally {
+    release.resolve();
+  }
+});
+
+test('the first publisher can request a sign-in link after the ordinary mutation deadline', async t => {
+  const state = workspace();
+  const project = launch(state);
+  const query = '?project=' + project.id + '&task=' + project.tasks[1].id;
+  const entry = origin + '/' + query + '&signin=start';
+  const release = Promise.withResolvers();
+  const requests = [];
+  const page = await session(t, state, undefined, { phone: true, async onAuthLink(data, destination) {
+    requests.push([data, destination]);
+    await release.promise;
+  } });
+  await controlRequestClock(page);
+  try {
+    await page.goto(entry);
+    await page.getByLabel('Email address').fill(lead.email);
+    await Promise.all([
+      page.waitForRequest(origin + '/api/workspace/auth/link' + query, { timeout: 5_000 }),
+      page.getByRole('button', { name: 'Continue', exact: true }).press('Enter'),
+    ]);
+    await page.clock.runFor(24_000);
+    await expect(page.getByRole('button', { name: 'Please wait…', exact: true })).toBeDisabled();
+    release.resolve();
+    await expect(page.getByRole('status')).toContainText('receive a sign-in link');
+    await expect(page.getByRole('main').getByRole('alert')).toHaveCount(0);
+    await expect(page).toHaveURL(entry);
+    assert.deepEqual(requests, [[{ email: lead.email }, query]]);
   } finally {
     release.resolve();
   }

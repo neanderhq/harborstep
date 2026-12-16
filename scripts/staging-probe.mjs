@@ -98,7 +98,7 @@ async function reminderTick(phase, reminderDate, instructions) {
 }
 
 async function contact(name, address, project, { replaceCurrent, replaceExpired, wrongAccount } = {}) {
-  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  let page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   page.setDefaultTimeout(15000);
   await page.goto(origin);
   await confirm(`In the ${name} browser, open the ${replaceCurrent || replaceExpired ? 'first' : 'actual'} Harborstep email invitation for ${project.name} at ${origin}, then sign in as the designated contact. Keep the invite link and credentials in the browser.`);
@@ -106,8 +106,8 @@ async function contact(name, address, project, { replaceCurrent, replaceExpired,
   const result = await (await get(page)).json();
   assert.equal(result.actor.lead, false);
   assert.equal(result.actor.email, address);
-  const invitation = page.getByRole('region', { name: 'Project invitation' });
-  const accept = invitation.getByRole('button', { name: 'Accept invitation', exact: true });
+  const invitation = () => page.getByRole('region', { name: 'Project invitation' });
+  const accept = () => invitation().getByRole('button', { name: 'Accept invitation', exact: true });
   if (replaceExpired) {
     const token = new URL(page.url()).searchParams.get('invite');
     assert.ok(token);
@@ -125,16 +125,48 @@ async function contact(name, address, project, { replaceCurrent, replaceExpired,
     assert.equal(page.url(), firstAddress);
     const [rejected] = await Promise.all([
       page.waitForResponse(response => response.url() === api && response.request().method() === 'POST'),
-      accept.click({ timeout: 8000 }),
+      accept().click({ timeout: 8000 }),
     ]);
     assert.equal(rejected.status(), 410);
-    await invitation.getByRole('alert').filter({ hasText: 'Ask your project lead for a new link.' }).waitFor();
+    await invitation().getByRole('alert').filter({ hasText: 'Ask your project lead for a new link.' }).waitFor();
     if (replaceExpired) {
       await get(page, '/projects/' + project.id, 404);
+      const fresh = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+      fresh.setDefaultTimeout(15000);
+      await fresh.goto(firstAddress);
+      await get(fresh, '', 401);
+      await fresh.getByRole('link', { name: 'Sign in to Harborstep' }).click();
+      await fresh.getByLabel('Email address').fill(address);
+      const [requested] = await Promise.all([
+        fresh.waitForResponse(response => new URL(response.url()).origin === origin &&
+          new URL(response.url()).pathname === '/api/workspace/auth/link' && response.request().method() === 'POST'),
+        fresh.getByRole('button', { name: 'Continue', exact: true }).press('Enter'),
+      ]);
+      assert.equal(requested.status(), 200);
+      assert.deepEqual(await requested.json(), { accepted: true });
+      const expiredToken = new URL(firstAddress).searchParams.get('invite');
+      assert.ok(new URL(requested.url()).searchParams.get('invite') === expiredToken,
+        'The sign-in request must preserve the expired invitation destination.');
+      const guidance = fresh.getByRole('status').filter({ hasText: 'ask your project lead for a new invitation' });
+      await guidance.waitFor();
+      const recovery = await guidance.innerText();
+      assert.ok([expiredToken, address, project.name].every(detail => !recovery.includes(detail)),
+        'Signed-out invitation guidance must be generic.');
+      await get(fresh, '', 401);
       await replaceExpired();
+      await page.close();
+      page = fresh;
+      await confirm(`In the fresh ${name} browser, open the delivered update 1 for ${project.name} and sign in with the address that received it.`);
+      const { actor } = await (await get(page)).json();
+      assert.equal(actor.lead, false);
+      assert.equal(actor.email, address);
+    } else {
+      await confirm(`In the same browser, open the delivered invitation marked update 1 for ${project.name}. Confirm its recipient and project match the first email.`);
     }
-    await confirm(`In the same browser, open the delivered invitation marked update 1 for ${project.name}. Confirm its recipient and project match the first email.`);
     assert.equal(new URL(page.url()).origin, origin);
+    const replacementToken = new URL(page.url()).searchParams.get('invite');
+    assert.ok(replacementToken && replacementToken !== new URL(firstAddress).searchParams.get('invite'),
+      'Open the delivered replacement invitation.');
   }
   if (wrongAccount) {
     const redemptionStep = step;
@@ -166,7 +198,7 @@ async function contact(name, address, project, { replaceCurrent, replaceExpired,
     checks[step] = 'passed';
     step = redemptionStep;
   }
-  await accept.click({ timeout: 8000 });
+  await accept().click({ timeout: 8000 });
   await page.waitForURL(url => url.origin === origin && url.searchParams.get('project') === project.id);
   await page.getByRole('heading', { name: project.name, exact: true }).waitFor();
   assert.equal((await (await get(page)).json()).actor.email, address);

@@ -50,6 +50,16 @@ The probe checks the seeded baseline before creating run-prefixed records. It wr
 
 ### Email checklist for each environment
 
+The sender inventory was reviewed against Harborstep source
+`e4637039514e8005589c0ce1033b36c7e1cca678` on 2026-12-16. In
+`lib/services.ts`, `mailMessage` renders the first invitation, numbered
+replacement and reminder, and `deliver` submits both formats to managed SES.
+In `lib/identity.ts`, `sendSignInLink` requests Identity Platform's managed
+`EMAIL_SIGNIN` message.
+Verification, recovery and any additional tenant templates require a review
+of the deployed provider configuration. Record the deployment revision again
+when collecting inbox captures and provider-template evidence.
+
 | Actual sender | Message kinds | Evidence to collect |
 | --- | --- | --- |
 | Harborstep through managed SES | First invitation and numbered replacement | Controlled inbox capture or sanitized send payload. Verify project and recipient context, the latest link and expiry recovery. |
@@ -71,6 +81,12 @@ identity kind includes its `disposition` (`mail` or `none`).
 
 For mail, add `sender`, `subject`, and the hexadecimal SHA-256 digests of the
 normalized absolute URLs as `htmlActionDigest` and `textActionDigest`.
+Review the actual MIME alternatives or provider templates and add a `bodies`
+object with entries for `text/html` and `text/plain`. In each entry set
+`present: true` only after confirming that format exists and record the
+visible `brand` as `Harborstep`. For application mail, also record the
+visible `project` name in each entry. Read those values from the body,
+independently of the subject and envelope. Keep the captures themselves local.
 Application captures also include `project`, `recipient` and `actionOrigin`.
 For identity mail, record `recipientContextVerified` and
 `deploymentActionVerified` after review. The `clients` object has a record for
@@ -89,7 +105,8 @@ delivered replacement in a separate browser with the established Vale session
 and checks 403 and account switching. The intended contact redeems the
 replacement from the original Cedar session.
 
-For the separate Vale expiry check, retain the first delivered invitation and
+For the separate Vale expiry check, sign in while the first invitation is current,
+retain the delivered invitation and
 verify that its stored deadline has passed before issuing any replacement. In a
 disposable environment, the operator may move only this unredeemed invitation's
 stored deadline into the past. Prepare local JSON evidence with `id`,
@@ -97,5 +114,8 @@ stored deadline into the past. Prepare local JSON evidence with `id`,
 stored token digest), `current: true`, `redeemed: false`, and UTC ISO
 timestamps `expiresAt` and `capturedAt` with milliseconds. Capture that
 state immediately before testing the expired link.
-The intended signed-in contact must get a 410 and recovery instructions, then
-be able to accept the delivered update 1 in the same session.
+The intended signed-in contact must get a 410 and recovery instructions.
+Open the expired link separately in a fresh signed-out browser and submit
+the intended address. The generic confirmation must tell the contact how to
+request a replacement. Use that fresh browser to sign in from the delivered
+update 1 and redeem it.

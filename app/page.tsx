@@ -15,8 +15,8 @@ const home: View = { section: 'projects', project: '', task: '', invite: '' };
 const refreshInterval = 5_000;
 const snapshotLifetime = 10_000;
 const mutationTimeout = 20_000;
-// First sign-in waits for tenant verification, publisher lookup and the lead write.
-const signInRedemptionTimeout = 90_000;
+// First-publisher link requests and redemption can each span several managed calls.
+const signInTimeout = 90_000;
 const reconnecting = <p className="notice" role="status">Your work is temporarily unavailable. Reconnecting…</p>;
 
 function locationView(): View {
@@ -640,7 +640,7 @@ export default function Home() {
       const result = await request<{ destination?: string }>(link
         ? '/auth/redeem?' + link.query : '/auth/link?' + query.toString(), {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        ...(link && { signal: AbortSignal.timeout(signInRedemptionTimeout) }),
+        signal: AbortSignal.timeout(signInTimeout),
         body: JSON.stringify({ email: address, ...(link ? { code: link.code } : {}) }),
       });
       if (result.destination) window.location.assign(result.destination);

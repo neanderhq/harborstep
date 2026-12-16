@@ -120,7 +120,7 @@ test('expiry evidence matches the delivered token digest and proves current unre
   }
 });
 
-test('email review rejects bare IDs, other deployments, mismatched links and incomplete client checks', () => {
+test('email review requires both branded body formats, project context, matching links and complete client checks', () => {
   const client = width => ({
     width, name: 'Test client', id: 'client-' + width, imagesDisabled: true, wraps: true, focus: true, touchTarget: true,
   });
@@ -128,6 +128,10 @@ test('email review rejects bare IDs, other deployments, mismatched links and inc
     id: 'capture-1', sourceEvidence: 'staging-1', deployment, kind: 'app-replacement-invitation-email',
     type: 'inbox-capture', sender: 'mail@example.test', subject: 'Updated onboarding invitation 1',
     project: 'Cedar Tools', recipient: 'cedar@example.test', actionOrigin: deployment.origin,
+    bodies: {
+      'text/html': { present: true, brand: 'Harborstep', project: 'Cedar Tools' },
+      'text/plain': { present: true, brand: 'Harborstep', project: 'Cedar Tools' },
+    },
     htmlActionDigest: 'e'.repeat(64), textActionDigest: 'e'.repeat(64), clients: { 375: client(375), 640: client(640) },
   };
   const context = {
@@ -136,6 +140,14 @@ test('email review rejects bare IDs, other deployments, mismatched links and inc
   };
   assert.deepEqual(verifyEmailRecord(record, context), { payload: 'capture-1', client: { 375: 'client-375', 640: 'client-640' } });
   assert.throws(() => verifyEmailRecord('capture-1', context));
+  assert.throws(() => verifyEmailRecord({ ...record, bodies: undefined }, context));
+  for (const format of ['text/html', 'text/plain']) {
+    for (const invalid of [undefined, { present: false }, { brand: undefined }, { brand: 'Other' },
+      { project: undefined }, { project: 'Vale Studio' }]) {
+      const body = invalid && { ...record.bodies[format], ...invalid };
+      assert.throws(() => verifyEmailRecord({ ...record, bodies: { ...record.bodies, [format]: body } }, context));
+    }
+  }
   for (const changed of [{ deployment: { ...deployment, environment: 'managed-preview' } },
     { sourceEvidence: 'preview-1' }, { project: 'Vale Studio' }, { recipient: 'vale@example.test' },
     { type: 'provider-template' }, { textActionDigest: 'f'.repeat(64) }, { clients: { 640: client(640) } },
@@ -148,9 +160,16 @@ test('email review rejects bare IDs, other deployments, mismatched links and inc
   assert.throws(() => verifyEmailRecord({ ...provider, type: 'inbox-capture' }, identityKind));
   const signIn = { ...identityKind, kind: 'identity-message-sign-in', rendered: true, disposition: 'mail' };
   const signInCapture = { ...record, kind: signIn.kind, disposition: 'mail',
+    bodies: {
+      'text/html': { present: true, brand: 'Harborstep' },
+      'text/plain': { present: true, brand: 'Harborstep' },
+    },
     recipientContextVerified: true, deploymentActionVerified: true };
   assert.deepEqual(verifyEmailRecord(signInCapture, signIn), verifyEmailRecord(record, context));
   assert.throws(() => verifyEmailRecord({ ...provider, kind: signIn.kind, disposition: 'none' },
     { ...signIn, rendered: false, disposition: 'none' }));
   assert.throws(() => verifyEmailRecord({ ...signInCapture, type: 'provider-configuration' }, signIn));
+  assert.throws(() => verifyEmailRecord({
+    ...signInCapture, bodies: { ...signInCapture.bodies, 'text/plain': { present: true } },
+  }, signIn));
 });
