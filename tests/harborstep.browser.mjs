@@ -46,7 +46,7 @@ function launch(state) {
   return state.projects[0];
 }
 
-async function session(t, state, actor, { phone = false, loseLaunch = false, loseInvite = false, loseUpload = false, loseAction, failSnapshot, onUpload } = {}) {
+async function session(t, state, actor, { phone = false, loseLaunch = false, loseInvite = false, loseUpload = false, loseAction, failSnapshot, onSnapshot, onUpload } = {}) {
   const context = await browser.newContext({
     viewport: phone ? { width: 375, height: 812 } : { width: 1440, height: 900 },
   });
@@ -83,6 +83,7 @@ async function session(t, state, actor, { phone = false, loseLaunch = false, los
         return await route.fulfill({ status: 201, json: { id } });
       }
       if (request.method() === 'GET') {
+        await onSnapshot?.();
         if (failSnapshot?.()) return await route.fulfill({ status: 503, json: { error: 'Temporarily unavailable' } });
         return await route.fulfill({ json: snapshot(state, actor, leads) });
       }
@@ -199,10 +200,13 @@ test('the former contact loses the open task and its shared content after reassi
   }
   const task = project.tasks[0];
   apply(state, contact, { action: 'comment', project: project.id, task: task.id, text: 'Shared approval note' }, leads);
+  const privateNote = 'Lead-only approval note';
+  apply(state, lead, { action: 'comment', project: project.id, task: task.id, text: privateNote, visibility: 'lead' }, leads);
   task.files.push({ id: 'approval', name: 'approval.txt', size: 3, visibility: 'customer' });
   const address = origin + '/?project=' + project.id + '&task=' + task.id;
   const operator = await session(t, state, lead);
   await operator.goto(address);
+  await expect(operator.getByText(privateNote, { exact: true })).toBeVisible();
   let outage = false;
   let failedReads = 0;
   const page = await session(t, state, contact, { failSnapshot() {
@@ -217,6 +221,7 @@ test('the former contact loses the open task and its shared content after reassi
   await expect(title).toBeVisible();
   await expect(file).toBeVisible();
   await expect(note).toBeVisible();
+  await expect(page.getByText(privateNote, { exact: true })).toHaveCount(0);
   const path = await file.getAttribute('href');
   const downloadStatus = () => page.evaluate(async href => (await fetch(href)).status, path);
   assert.equal(await downloadStatus(), 200);
@@ -248,6 +253,12 @@ test('the former contact loses the open task and its shared content after reassi
   await expect(note).toHaveCount(0);
   await expect(page).toHaveURL(address);
   assert.deepEqual(await page.evaluate(() => window.__contactDocument), { focusChanges: 0, startedFocused: true });
+  await expect(page.getByText(privateNote, { exact: true })).toHaveCount(0);
+  const newOwner = await session(t, state, replacement);
+  await newOwner.goto(address);
+  await expect(newOwner.getByText('Shared approval note', { exact: true })).toBeVisible();
+  await expect(newOwner.getByText(privateNote, { exact: true })).toHaveCount(0);
+  await expect(operator.getByText(privateNote, { exact: true })).toBeVisible();
 });
 
 test('stationary Overdue hides stale owners during an outage and recovers without reload', async t => {
@@ -338,7 +349,11 @@ test('invitation failure offers safe recovery and account switching keeps the in
   const invite = state.mail.at(-1).token;
   const wrong = await session(t, state, { ...contact, email: 'wrong@example.test' });
   await wrong.goto(origin + '/?invite=' + invite);
-  await wrong.getByRole('button', { name: 'Accept invitation' }).click();
+  const [denied] = await Promise.all([
+    wrong.waitForResponse(response => response.url() === origin + '/api/workspace' && response.request().method() === 'POST'),
+    wrong.getByRole('button', { name: 'Accept invitation' }).click(),
+  ]);
+  assert.equal(denied.status(), 403);
   const accountAlert = wrong.getByRole('region', { name: 'Project invitation' }).getByRole('alert');
   await expect(accountAlert).toContainText('switch accounts');
   await expect(accountAlert).not.toContainText(invite);
@@ -609,6 +624,179 @@ test('a slow contact upload preserves the selected file, unsent comment and uplo
   assert.equal(keys.length, 2);
   assert.equal(keys[0], keys[1]);
   await expect(comment).toHaveValue('Unsent approval details');
+});
+
+test('retry recovers a stalled first snapshot and preserves the invitation destination', async t => {
+  const state = workspace();
+  const project = launch(state);
+  apply(state, lead, { action: 'invite', project: project.id, email: contact.email }, leads);
+  const address = origin + '/?invite=' + state.mail[0].token;
+  const release = Promise.withResolvers();
+  let retrying = false;
+  let stalled = false;
+  const page = await session(t, state, contact, { async onSnapshot() {
+    if (!retrying) {
+      stalled = true;
+      await release.promise;
+    }
+  } });
+  try {
+    await page.goto(address);
+    await expect(page.getByText('Checking your session…', { exact: true })).toBeVisible();
+    const welcome = page.getByRole('main');
+    const retry = welcome.getByRole('button', { name: 'Retry', exact: true });
+    await expect(retry).toBeVisible({ timeout: 8_000 });
+    await expect(welcome.getByRole('alert')).toHaveText('Could not check your session. Try again.');
+    assert.equal(stalled, true);
+    await page.evaluate(() => { window.__snapshotRetryDocument = true; });
+    retrying = true;
+    await retry.press('Enter');
+    const invite = page.getByRole('region', { name: 'Project invitation' });
+    await expect(invite).toBeVisible();
+    await expect(page).toHaveURL(address);
+    assert.equal(await page.evaluate(() => window.__snapshotRetryDocument), true);
+    await invite.getByRole('button', { name: 'Accept invitation', exact: true }).click();
+    await expect(page).toHaveURL(origin + '/?project=' + project.id);
+    await expect(page.getByRole('heading', { name: project.name, exact: true })).toBeVisible();
+  } finally {
+    release.resolve();
+  }
+});
+
+test('a committed upload clears saving after its snapshot stalls and restores the draft through polling', async t => {
+  const state = workspace();
+  const project = launch(state);
+  const [task] = project.tasks;
+  apply(state, lead, { action: 'invite', project: project.id, email: contact.email }, leads);
+  apply(state, contact, { action: 'redeem', token: state.mail[0].token }, leads);
+  const release = Promise.withResolvers();
+  let stallNextRead = false;
+  let stalledReads = 0;
+  let outage = false;
+  let uploads = 0;
+  const page = await session(t, state, contact, {
+    onUpload() {
+      uploads++;
+      outage = true;
+      stallNextRead = true;
+    },
+    async onSnapshot() {
+      if (!stallNextRead) return;
+      stallNextRead = false;
+      stalledReads++;
+      await release.promise;
+    },
+    failSnapshot: () => outage,
+  });
+  try {
+    const address = origin + '/?project=' + project.id + '&task=' + task.id;
+    await page.goto(address);
+    const comment = page.getByRole('textbox', { name: 'Comment', exact: true });
+    await comment.fill('Unsent approval details');
+    await page.evaluate(() => { window.__postSaveDocument = true; });
+    await page.getByLabel('Evidence file').setInputFiles({ name: 'approval.txt', mimeType: 'text/plain', buffer: Buffer.from('yes') });
+    await page.getByRole('button', { name: 'Upload evidence', exact: true }).click();
+    await expect(page.getByText('Evidence uploaded.', { exact: true })).toBeVisible();
+    await expect.poll(() => stalledReads).toBe(1);
+    assert.equal(task.files.length, 1);
+    await expect(page.getByRole('main')).toHaveAttribute('aria-busy', 'false', { timeout: 8_000 });
+    await expect(page.getByText('Refreshing your workspace…')).toBeVisible();
+    await expect(page.getByText('Your work is temporarily unavailable. Reconnecting…')).toBeVisible({ timeout: 12_000 });
+    outage = false;
+    // Keep the stalled route held so recovery can only come from another GET.
+    await expect(page.getByRole('link', { name: 'approval.txt', exact: true })).toHaveCount(1, { timeout: 8_000 });
+    await expect(comment).toHaveValue('Unsent approval details');
+    await expect(page.getByRole('button', { name: 'Post comment', exact: true })).toBeEnabled();
+    await expect(page.getByText('Refreshing your workspace…')).toHaveCount(0);
+    await expect(page).toHaveURL(address);
+    assert.equal(await page.evaluate(() => window.__postSaveDocument), true);
+    assert.equal(uploads, 1);
+    assert.equal(task.files.length, 1);
+  } finally {
+    release.resolve();
+  }
+});
+
+test('a committed upload with a stalled response resumes polling and retries the original upload', async t => {
+  const state = workspace();
+  const project = launch(state);
+  const [task] = project.tasks;
+  apply(state, lead, { action: 'invite', project: project.id, email: contact.email }, leads);
+  apply(state, contact, { action: 'redeem', token: state.mail[0].token }, leads);
+  const release = Promise.withResolvers();
+  const keys = [];
+  const page = await session(t, state, contact, { async onUpload(key) {
+    keys.push(key);
+    if (keys.length === 1) await release.promise;
+  } });
+  const address = origin + '/?project=' + project.id + '&task=' + task.id;
+  try {
+    await page.goto(address);
+    const comment = page.getByRole('textbox', { name: 'Comment', exact: true });
+    const evidence = page.getByLabel('Evidence file');
+    const upload = page.getByRole('button', { name: 'Upload evidence', exact: true });
+    const main = page.getByRole('main');
+    await comment.fill('Unsent approval details');
+    await evidence.setInputFiles({ name: 'approval.txt', mimeType: 'text/plain', buffer: Buffer.from('yes') });
+    await page.evaluate(() => { window.__uploadResponseDocument = true; });
+    await upload.click();
+    await expect.poll(() => task.files.length).toBe(1);
+    await expect(main).toHaveAttribute('aria-busy', 'true');
+    await expect(page.getByText('Your work is temporarily unavailable. Reconnecting…')).toBeVisible({ timeout: 12_000 });
+    await expect(main.getByRole('alert')).toHaveText(/could not confirm the change/, { timeout: 25_000 });
+    await expect(main).toHaveAttribute('aria-busy', 'false');
+    await expect(page.getByRole('link', { name: 'approval.txt', exact: true })).toHaveCount(1);
+    await expect(comment).toHaveValue('Unsent approval details');
+    await expect(evidence).toHaveValue(/approval\.txt$/);
+    await expect(upload).toBeEnabled();
+    await upload.click();
+    await expect(page.getByText('Evidence uploaded.', { exact: true })).toBeVisible();
+    await expect(main).toHaveAttribute('aria-busy', 'false');
+    await expect(page.getByRole('link', { name: 'approval.txt', exact: true })).toHaveCount(1);
+    await expect(comment).toHaveValue('Unsent approval details');
+    assert.equal(keys.length, 2);
+    assert.equal(keys[0], keys[1]);
+    assert.equal(task.files.length, 1);
+    await expect(page).toHaveURL(address);
+    assert.equal(await page.evaluate(() => window.__uploadResponseDocument), true);
+  } finally {
+    release.resolve();
+  }
+});
+
+test('milestone rows show distinct assignees and unassigned work at desktop and phone widths', async t => {
+  const state = workspace();
+  const project = launch(state);
+  const [approval, review] = project.tasks;
+  const names = ['Cedar' + 'W'.repeat(100), 'Vale' + 'M'.repeat(100)];
+  const people = [contact, { ...contact, email: 'vale@example.test', subject: 'vale' }];
+  for (const [index, person] of people.entries()) {
+    apply(state, lead, { action: 'invite', project: project.id, email: person.email }, leads);
+    apply(state, { ...person, name: names[index] }, { action: 'redeem', token: state.mail.at(-1).token }, leads);
+  }
+  Object.assign(review, { owner: 'customer', assignee: people[1].email });
+  project.tasks.push({ ...approval, id: 'extra', title: 'Collect evidence', assignee: '' });
+  const legacyEmail = 'legacy@example.test';
+  project.contacts[legacyEmail] = 'legacy';
+  project.tasks.push({ ...approval, id: 'legacy', title: 'Review account history', assignee: legacyEmail });
+  const page = await session(t, state, lead);
+  await page.goto(origin + '/?project=' + project.id);
+  const rows = page.getByRole('region', { name: 'Milestones and tasks' });
+  for (const width of [1440, 375]) {
+    await page.setViewportSize({ width, height: 812 });
+    await expect(rows.getByRole('heading', { name: milestone, exact: true })).toBeVisible();
+    for (const [index, task] of [approval, review].entries()) {
+      const row = rows.getByRole('button', { name: new RegExp(task.title) });
+      await expect(row.getByText(`${names[index]} (${people[index].email})`, { exact: true })).toBeVisible();
+      await expect(row).toContainText(`Assigned to ${names[index]} (${people[index].email})`);
+    }
+    await expect(rows.getByRole('button', { name: /Collect evidence/ })).toContainText('Unassigned');
+    const legacy = rows.getByRole('button', { name: /Review account history/ });
+    await expect(legacy.getByText(legacyEmail, { exact: true })).toBeVisible();
+    await expect(legacy).toContainText('Assigned to ' + legacyEmail);
+    assert.equal(await rows.evaluate(region => region.scrollWidth <= region.clientWidth), true);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  }
 });
 
 test('long message captions and their actions fit at 375 and 640 pixels', async t => {

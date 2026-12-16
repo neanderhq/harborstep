@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
+import { Pool } from 'pg';
 import { change, deliver, invitationDelivery, saveEvidence } from '../lib/services.ts';
 import { beginLogin, finishLogin, loginCallbackCookie, loginFailureTarget } from '../lib/identity.ts';
-import { apply, projectFor, queueReminders, snapshot, taskFor } from '../lib/workflow.ts';
+import { apply, projectFor, queueReminders, reconcileReminder, snapshot, taskFor } from '../lib/workflow.ts';
+import { initializeTemplate } from '../.neander/seed.mjs';
 
 const appOrigin = 'https://harborstep.example.test';
 const issuer = 'https://oidc.example.test';
@@ -18,11 +21,11 @@ const project = {
 
 function environment(t) {
   const values = {
-    HARBORSTEP_ORIGIN: appOrigin, DATABASE_URL: 'postgresql://fixture.neon.tech/test',
+    HARBORSTEP_ORIGIN: appOrigin, DATABASE_URL: 'postgresql://127.0.0.1:5432/test',
     HARBORSTEP_MAIL_FROM: 'Harborstep <mail@example.test>', RESEND_API_KEY: 'test',
     HARBORSTEP_SESSION_SECRET: 'fictional-local-test-key-long-enough', HARBORSTEP_OIDC_ISSUER: issuer,
     HARBORSTEP_OIDC_CLIENT_ID: 'client', HARBORSTEP_OIDC_CLIENT_SECRET: 'test',
-    HARBORSTEP_EVIDENCE_BUCKET: 'fixture',
+    NEANDER_STORAGE_BUCKET: 'fixture',
   };
   const previous = Object.fromEntries(Object.keys(values).map(key => [key, process.env[key]]));
   Object.assign(process.env, values);
@@ -50,23 +53,64 @@ function mailFixture(t, workspace, { beforeSave, afterSave, send, storage } = {}
       accepted.set(key, options.body);
       return Response.json({ id: key });
     }
-    if (storage && url !== 'https://api.neon.tech/sql') return storage(String(url), options);
-    assert.equal(url, 'https://api.neon.tech/sql');
-    const { query, params } = JSON.parse(options.body);
+    assert.ok(storage, 'An unexpected integration attempted to use fetch.');
+    return storage(String(url), options);
+  });
+  t.mock.method(Pool.prototype, 'query', async (query, params) => {
     if (query.startsWith('SELECT')) {
-      return Response.json({ rows: [{ revision: String(revision), data: JSON.stringify(state), leads: JSON.stringify([lead]) }] });
+      return { rows: [{ revision: String(revision), data: JSON.stringify(state), leads: JSON.stringify([lead]) }] };
     }
     const next = JSON.parse(params[0]);
     const failure = await beforeSave?.(next);
-    if (failure) return failure;
-    if (Number(params[1]) !== revision) return Response.json({ rows: [] });
+    if (failure) throw new Error('Fixture rejected the write.');
+    if (Number(params[1]) !== revision) return { rows: [] };
     state = next;
     revision++;
     await afterSave?.(next);
-    return Response.json({ rows: [{ id: '1' }] });
+    return { rows: [{ id: '1' }] };
   });
   return { accepted, requests, workspace: () => state };
 }
+
+test('template initialization migrates before seeding and preserves edits on retry', async t => {
+  environment(t);
+  const migration = await readFile(new URL('../db/001_harborstep.sql', import.meta.url), 'utf8');
+  let workspace;
+  let revision = 0;
+  const operations = [];
+  let migrationAvailable = false;
+  t.mock.method(Pool.prototype, 'query', async (query, params) => {
+    if (query === migration) {
+      operations.push('migrate');
+      if (!migrationAvailable) throw new Error('Fixture rejected the migration.');
+      workspace ??= { plans: [], projects: [], invites: [], mail: [] };
+      return { rows: [] };
+    }
+    assert.ok(workspace, 'Do not access workspace tables before migration.');
+    if (query.startsWith('SELECT')) {
+      operations.push('read');
+      return { rows: [{ revision: String(revision), data: JSON.stringify(workspace), leads: '[]' }] };
+    }
+    assert.match(query, /^UPDATE harborstep_workspace\b/);
+    operations.push('seed');
+    assert.equal(params[1], String(revision));
+    workspace = JSON.parse(params[0]);
+    revision++;
+    return { rows: [{ id: '1' }] };
+  });
+
+  await assert.rejects(initializeTemplate(), { status: 502 });
+  assert.deepEqual(operations, ['migrate']);
+  migrationAvailable = true;
+  await initializeTemplate();
+  assert.deepEqual(operations.slice(1), ['migrate', 'read', 'seed']);
+  assert.deepEqual(workspace.plans.map(plan => plan.name), ['Pilot onboarding']);
+  assert.deepEqual([workspace.projects, workspace.invites, workspace.mail], [[], [], []]);
+  workspace.plans[0].name = 'Saved edit';
+  const edited = structuredClone(workspace);
+  await initializeTemplate();
+  assert.deepEqual(workspace, edited);
+});
 
 test('an accepted reminder retries the identical provider body after a failed sent write and a rename', async t => {
   const state = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
@@ -185,6 +229,39 @@ test('outbound payloads match HTML and text destinations and escape project cont
     assert.ok(text.includes(name));
     assert.match(html.replaceAll('<wbr>', ''), /Cèdre 契約 &lt;img src=x&gt; &amp; 界/);
   }
+});
+
+test('an expired delivered invitation gets a numbered replacement with matching HTML and text links', async t => {
+  const fixture = mailFixture(t, { plans: [], projects: [structuredClone(project)], invites: [], mail: [] });
+  const recipient = { email: 'new@example.test', name: 'New contact', subject: 'new', lead: false };
+  const start = new Date();
+  const first = await change(state => apply(state, lead, {
+    action: 'invite', project: 'project', email: recipient.email,
+  }, [lead], start));
+  const firstToken = fixture.workspace().mail[0].token;
+  assert.equal(await invitationDelivery(first), 'accepted');
+  const afterExpiry = new Date(start.getTime() + 7 * 86_400_000 + 1);
+  assert.throws(() => apply(fixture.workspace(), recipient, { action: 'redeem', token: firstToken }, [lead], afterExpiry),
+    { status: 410 });
+  await change(state => { state.invites[0].expires = new Date(start.getTime() - 1).toISOString(); });
+
+  const replacement = await change(state => apply(state, lead, {
+    action: 'invite', project: 'project', email: recipient.email,
+  }, [lead]));
+  const replacementToken = fixture.workspace().mail.find(mail => mail.id === replacement).token;
+  assert.notEqual(replacementToken, firstToken);
+  assert.equal(await invitationDelivery(replacement), 'accepted');
+  assert.equal(fixture.requests.length, 2);
+  const payload = JSON.parse(fixture.requests[1].body);
+  const destination = new URL('/', appOrigin);
+  destination.searchParams.set('invite', replacementToken);
+  assert.deepEqual(payload.to, [recipient.email]);
+  assert.equal(payload.from, 'Harborstep <mail@example.test>');
+  assert.equal(payload.subject, `Harborstep · Updated onboarding invitation 1 for ${longName}`);
+  assert.ok(payload.text.includes('Open invitation: ' + destination.href));
+  assert.ok(payload.html.includes(`href="${destination.href}">Open invitation</a>`));
+  assert.equal(await change(state => apply(state, recipient, { action: 'redeem', token: replacementToken }, [lead])),
+    'project');
 });
 
 test('reminders distinguish two projects for the same recipient while task access follows reassignment', async t => {
@@ -330,13 +407,16 @@ test('an unresolved reminder past the provider retry window retains the fence wi
   const lateAcceptance = Promise.withResolvers();
   let providerAcceptance;
   const fixture = mailFixture(t, state, {
-    send() {
+    send(payload) {
+      if (payload.to[0] !== former) return;
       const { key, body } = fixture.requests.at(-1);
       providerAcceptance = lateAcceptance.promise.then(() => fixture.accepted.set(key, body));
       throw new DOMException('Local request timed out', 'TimeoutError');
     },
   });
   assert.equal((await deliver()).failed, 1);
+  const mailId = fixture.workspace().mail[0].id;
+  await assert.rejects(change(workspace => reconcileReminder(workspace, mailId, 'not-accepted', 'provider-case')), { status: 409 });
   t.mock.timers.tick(8 * 24 * 3_600_000);
   await change((workspace, leads) => queueReminders(workspace, leads, new Date()));
   assert.deepEqual(await deliver(), { sent: 0, failed: 0, remaining: 0, unconfirmed: 1 });
@@ -346,11 +426,60 @@ test('an unresolved reminder past the provider retry window retains the fence wi
     const task = workspace.projects[0].tasks[0];
     apply(workspace, lead, { ...task, version: 0, action: 'edit-task', project: 'project', task: 'task', assignee: current }, leads);
   }), { status: 409, message: /delivery is unconfirmed/ });
+  const acceptedAt = new Date().toISOString();
   lateAcceptance.resolve();
   await providerAcceptance;
   assert.deepEqual(await deliver(), { sent: 0, failed: 0, remaining: 0, unconfirmed: 1 });
   assert.equal(fixture.requests.length, 1);
   assert.equal(fixture.accepted.size, 1);
+  await assert.rejects(change(workspace => reconcileReminder(workspace, mailId, 'accepted', 'provider-case', 'invalid')), { status: 400 });
+  await change(workspace => reconcileReminder(workspace, mailId, 'accepted', 'provider-case', acceptedAt));
+  await change(workspace => reconcileReminder(workspace, mailId, 'accepted', 'provider-case', acceptedAt));
+  await assert.rejects(change(workspace => reconcileReminder(workspace, mailId, 'not-accepted', 'different-case')), { status: 409 });
+  assert.equal(fixture.workspace().mail[0].sent, acceptedAt);
+  await change((workspace, leads) => queueReminders(workspace, leads, new Date()));
+  assert.deepEqual(await deliver(), { sent: 0, failed: 0, remaining: 0 });
+  await change((workspace, leads) => {
+    const [task] = workspace.projects[0].tasks;
+    apply(workspace, lead, { ...task, version: 0, action: 'edit-task', project: 'project', task: 'task', assignee: current }, leads);
+    queueReminders(workspace, leads, new Date());
+  });
+  assert.deepEqual(await deliver(), { sent: 1, failed: 0, remaining: 0 });
+  await change((workspace, leads) => queueReminders(workspace, leads, new Date()));
+  assert.deepEqual(await deliver(), { sent: 0, failed: 0, remaining: 0 });
+  assert.equal(fixture.requests.length, 2);
+  assert.deepEqual([...fixture.accepted.values()].map(body => JSON.parse(body).to[0]), [former, current]);
+});
+
+test('confirmed nonacceptance after the retry cutoff frees reassignment without replaying the retired key', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-10-01T12:00:00Z') });
+  const state = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
+  queueReminders(state, [lead], new Date());
+  const mailId = state.mail[0].id;
+  const fixture = mailFixture(t, state, {
+    send(payload) {
+      if (payload.to[0] === former) throw new DOMException('Local request timed out', 'TimeoutError');
+    },
+  });
+  assert.equal((await deliver()).failed, 1);
+  t.mock.timers.tick(24 * 3_600_000);
+  await assert.rejects(change((workspace, leads) => {
+    const [task] = workspace.projects[0].tasks;
+    apply(workspace, lead, { ...task, version: 0, action: 'edit-task', project: 'project', task: 'task', assignee: current }, leads);
+  }), { status: 409 });
+  await change(workspace => reconcileReminder(workspace, mailId, 'not-accepted', 'provider-case'));
+  await change(workspace => reconcileReminder(workspace, mailId, 'not-accepted', 'provider-case'));
+  await change((workspace, leads) => {
+    const [task] = workspace.projects[0].tasks;
+    apply(workspace, lead, { ...task, version: 0, action: 'edit-task', project: 'project', task: 'task', assignee: current }, leads);
+    queueReminders(workspace, leads, new Date());
+  });
+  assert.deepEqual(await deliver(), { sent: 1, failed: 0, remaining: 0 });
+  await change((workspace, leads) => queueReminders(workspace, leads, new Date()));
+  assert.deepEqual(await deliver(), { sent: 0, failed: 0, remaining: 0 });
+  assert.equal(fixture.workspace().mail.find(row => row.id === mailId).reminderResolution.outcome, 'not-accepted');
+  assert.equal(fixture.requests.filter(request => request.key === 'harborstep-' + mailId).length, 1);
+  assert.deepEqual([...fixture.accepted.values()].map(body => JSON.parse(body).to[0]), [current]);
 });
 
 test('a confirmed initial provider rejection lets the lead reassign and notify only the new owner', async t => {
@@ -607,6 +736,7 @@ test('evidence retry after a committed save returns the original attachment and 
       if (url.startsWith('http://metadata.google.internal/')) return Response.json({ access_token: 'fixture', expires_in: 3600 });
       const target = new URL(url);
       assert.equal(target.hostname, 'storage.googleapis.com');
+      assert.equal(target.pathname, '/upload/storage/v1/b/fixture/o');
       assert.equal(target.searchParams.get('ifGenerationMatch'), '0');
       writes++;
       objects.set(target.searchParams.get('name'), options.body);
