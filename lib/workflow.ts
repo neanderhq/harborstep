@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 
 export type Owner = 'lead' | 'customer';
 export type Actor = { email: string; name: string; subject: string; lead: boolean };
-export type Lead = { email: string; name: string };
+export type Lead = { email: string; name: string; subject?: string };
 export type PlanTask = { id: string; title: string; milestone: string; owner: Owner; days: number; dependencies: string[] };
 export type Plan = { id: string; name: string; tasks: PlanTask[]; version?: number };
 type CreationRequest = { key: string; details: string };
@@ -26,11 +26,15 @@ export type Mail = {
   invitationUpdate?: number; superseded?: true;
   reminderHandoff?: { key: string; expires: string };
   reminderAttemptedAt?: string;
+  invitationAttemptedAt?: string;
+  mailProvider?: 'ses';
+  providerMessageId?: string;
   reminderResolution?: { outcome: 'accepted' | 'not-accepted'; evidence: string; resolvedAt: string };
 };
 export type Workspace = {
   plans: StoredPlan[]; projects: Project[]; invites: Invite[]; mail: Mail[];
   inviteRequests?: InviteRequest[]; templateSeeded?: true;
+  reminderSchedule?: { fingerprint: string; arn: string; lastRun?: string; invocation?: string };
 };
 
 export function deferMail(state: Workspace, id: string) {
@@ -51,7 +55,7 @@ const day = 86_400_000;
 export const id = () => randomUUID();
 export const date = (now: Date) => now.toISOString().slice(0, 10);
 const addDays = (now: Date, days: number) => new Date(now.getTime() + day * days);
-// Leave time for a retry to finish inside the provider's 24-hour idempotency window.
+// Bound retries of confirmed rejections and retention of active invitation payloads.
 export const mailCutoff = (now: Date) => new Date(now.getTime() - 23 * 3_600_000).toISOString();
 export const pendingMail = (mail: Mail, cutoff: string) =>
   !mail.sent && !mail.reminderResolution && (mail.reminderAttemptedAt ?? mail.created) >= cutoff &&
@@ -134,7 +138,7 @@ export function snapshot(state: Workspace, actor: Actor, leads: Lead[], now = ne
   return {
     actor: { email: actor.email, name: actor.name, lead: actor.lead },
     today: date(now),
-    leads: actor.lead ? leads : [],
+    leads: actor.lead ? leads.map(({ email, name }) => ({ email, name })) : [],
     plans: actor.lead ? state.plans.map(({ id, name, tasks, version }) => ({ id, name, tasks, version: version ?? 0 })) : [],
     projects: projects.map(project => ({
       id: project.id, name: project.name, customer: project.customer,

@@ -118,7 +118,7 @@ test('email review rejects bare IDs, other deployments, mismatched links and inc
     { clients: { 375: client(375), 640: { ...client(640), focus: false } } }]) {
     assert.throws(() => verifyEmailRecord({ ...record, ...changed }, context));
   }
-  const identityKind = { ...context, kind: 'oidc-message-sign-in', rendered: false, project: undefined, recipient: undefined };
+  const identityKind = { ...context, kind: 'identity-message-sign-in', rendered: false, project: undefined, recipient: undefined };
   const provider = { id: 'provider-1', sourceEvidence: 'staging-1', deployment, kind: identityKind.kind, type: 'provider-configuration' };
   assert.deepEqual(verifyEmailRecord(provider, identityKind), { payload: 'provider-1' });
   assert.throws(() => verifyEmailRecord({ ...provider, type: 'inbox-capture' }, identityKind));

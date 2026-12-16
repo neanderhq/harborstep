@@ -418,6 +418,36 @@ test('failed sign-in feedback and retry links survive with or without a workspac
   }
 });
 
+test('managed sign-in preserves a pending invitation through email-link redemption', async t => {
+  const page = await session(t, workspace(), undefined, { phone: true });
+  const destination = '/?invite=fixture_invitation';
+  const providerLink = 'https://tenant.example.test/action?' + new URLSearchParams({
+    oobCode: 'fixture-code', continueUrl: origin + destination + '&signin=link',
+  });
+  const attempts = [];
+  await page.route('**/api/workspace/auth/*', async route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (url.pathname.endsWith('/login')) {
+      return route.fulfill({ status: 303, headers: { location: origin + destination + '&signin=start' } });
+    }
+    attempts.push([url.pathname, url.search, request.postDataJSON()]);
+    return route.fulfill({ json: url.pathname.endsWith('/redeem') ? { destination: origin + destination } : { accepted: true } });
+  });
+  await page.goto(origin + destination + '&signin=failed');
+  await page.getByRole('link', { name: 'Sign in to Harborstep' }).click();
+  await page.getByLabel('Email address').fill(contact.email);
+  await page.getByRole('button', { name: 'Continue', exact: true }).click();
+  await expect(page.getByRole('status')).toContainText('receive a sign-in link');
+  await page.getByLabel('Sign-in link (if you have one)').fill(providerLink);
+  await page.getByRole('button', { name: 'Continue', exact: true }).click();
+  await expect(page).toHaveURL(origin + destination);
+  assert.deepEqual(attempts, [
+    ['/api/workspace/auth/link', '?invite=fixture_invitation', { email: contact.email }],
+    ['/api/workspace/auth/redeem', '?invite=fixture_invitation', { email: contact.email, code: 'fixture-code' }],
+  ]);
+});
+
 test('switching accounts from a phone reminder opens the original task', async t => {
   const state = workspace();
   const project = launch(state);

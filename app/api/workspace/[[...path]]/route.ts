@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { apply, AppError, evidenceFor, field, projectFor, queueReminders, snapshot } from '../../../../lib/workflow';
+import { apply, AppError, evidenceFor, field, projectFor, snapshot } from '../../../../lib/workflow';
 import type { Actor, Lead } from '../../../../lib/workflow';
-import { beginLogin, cookieOptions, equal, finishLogin, loginCallbackCookie, loginFailureTarget, loginSeconds, session, sessionCookie, sessionSeconds, sessionValue } from '../../../../lib/identity';
-import { change, deliver, invitationDelivery, objectKey, origin, read, readObject, saveEvidence, setting } from '../../../../lib/services';
+import { cookieOptions, destination, equal, redeemSignInLink, sendSignInLink, session, sessionCookie, sessionSeconds, sessionValue } from '../../../../lib/identity';
+import { change, invitationDelivery, objectKey, origin, read, readObject, saveEvidence } from '../../../../lib/services';
+import { ensureReminderSchedule, runReminders, schedulerAuthorization } from '../../../../lib/reminders';
 
 import { body, readAction } from '../../../../lib/request-body';
 
@@ -23,8 +24,16 @@ function identity(request: NextRequest) {
 }
 
 function withRole(value: ReturnType<typeof identity>, leads: Lead[]): Actor {
-  const lead = leads.find(item => item.email === value.email);
+  const lead = leads.find(item => item.email === value.email && item.subject === value.subject);
   return { ...value, name: lead?.name ?? value.name, lead: Boolean(lead) };
+}
+
+async function registerSchedule() {
+  try {
+    await ensureReminderSchedule();
+  } catch {
+    console.warn('Harborstep could not register its managed reminder schedule.');
+  }
 }
 
 function sameOrigin(request: NextRequest) {
@@ -55,31 +64,26 @@ async function evidenceUpload(request: NextRequest, projectId: string, taskId: s
 
 export async function GET(request: NextRequest, { params }: Context) {
   const path = (await params).path ?? [];
-  const isCallback = path.join('/') === 'auth/callback';
-  let login: ReturnType<typeof loginCallbackCookie> = undefined;
   try {
     if (path.join('/') === 'auth/login') {
-      const login = await beginLogin(request.nextUrl.searchParams);
-      const response = redirect(login.redirect);
-      response.cookies.set(login.cookieName, login.cookie, { ...cookieOptions, maxAge: loginSeconds });
-      return response;
-    }
-    if (isCallback) {
-      login = loginCallbackCookie(request.nextUrl.searchParams, name => request.cookies.get(name)?.value);
-      const auth = await finishLogin(request.nextUrl.searchParams, login?.value);
-      const target = new URL('/', origin());
-      if (auth.invite) target.searchParams.set('invite', auth.invite);
-      if (auth.project) target.searchParams.set('project', auth.project);
-      if (auth.task) target.searchParams.set('task', auth.task);
-      const response = redirect(target);
-      response.cookies.set(sessionCookie, sessionValue(auth.identity), { ...cookieOptions, maxAge: sessionSeconds });
-      if (login) response.cookies.set(login.name, '', { ...cookieOptions, maxAge: 0 });
-      return response;
+      const target = destination(request.nextUrl.searchParams);
+      target.searchParams.set('signin', 'start');
+      return redirect(target);
     }
     const user = identity(request);
     const { state, leads } = await read();
     const actor = withRole(user, leads);
     if (!path.length) return json(snapshot(state, actor, leads));
+    if (path.join('/') === 'jobs/status' && actor.lead) {
+      return json({
+        schedule: state.reminderSchedule?.arn,
+        lastRun: state.reminderSchedule?.lastRun,
+        invocation: state.reminderSchedule?.invocation,
+        messages: state.mail.filter(mail => mail.providerMessageId).map(mail => ({
+          kind: mail.kind, project: mail.project, task: mail.task, sent: mail.sent, providerId: mail.providerMessageId,
+        })),
+      });
+    }
     if (path[0] === 'evidence' && path.length === 4) {
       const [, project, task, file] = path;
       const item = evidenceFor(state, actor, project, task, file);
@@ -96,32 +100,34 @@ export async function GET(request: NextRequest, { params }: Context) {
       return json(data.projects.find(project => project.id === path[1]));
     }
     throw notFound();
-  } catch (error) {
-    if (path[0] === 'auth') {
-      try {
-        const target = loginFailureTarget(request.nextUrl.searchParams, login?.value, isCallback);
-        const response = redirect(target);
-        if (login) response.cookies.set(login.name, '', { ...cookieOptions, maxAge: 0 });
-        return response;
-      } catch { /* Return the configuration error when no public origin is configured. */ }
-    }
-    return handleError(error);
-  }
+  } catch (error) { return handleError(error); }
 }
 
 export async function POST(request: NextRequest, { params }: Context) {
   const path = (await params).path ?? [];
   try {
     if (path.join('/') === 'jobs/reminders') {
-      const key = setting('HARBORSTEP_SCHEDULER_SECRET');
-      if (key.length < 32 || !equal(request.headers.get('authorization') ?? '', 'Bearer ' + key)) {
+      if (!equal(request.headers.get('authorization') ?? '', 'Bearer ' + schedulerAuthorization())) {
         throw new AppError(401, 'This job requires scheduler authorization.');
       }
-      await change((state, leads) => queueReminders(state, leads, new Date()));
-      const delivery = await deliver();
+      const invocation = request.headers.get('x-harborstep-invocation');
+      if (!invocation || !/^[a-f0-9-]{36}$/.test(invocation)) throw new AppError(400, 'Invalid reminder invocation.');
+      const delivery = await runReminders(invocation);
       return json(delivery, delivery.failed || delivery.remaining ? 503 : 200);
     }
     sameOrigin(request);
+    if (path.join('/') === 'auth/link') {
+      await sendSignInLink(await readAction(request), destination(request.nextUrl.searchParams));
+      return json({ accepted: true });
+    }
+    if (path.join('/') === 'auth/redeem') {
+      const user = await redeemSignInLink(await readAction(request));
+      const { leads } = await read();
+      if (withRole(user, leads).lead) await registerSchedule();
+      const response = json({ signedIn: true, destination: destination(request.nextUrl.searchParams).href });
+      response.cookies.set(sessionCookie, sessionValue(user), { ...cookieOptions, maxAge: sessionSeconds });
+      return response;
+    }
     if (path.join('/') === 'auth/logout') {
       const response = json({ signedOut: true });
       response.cookies.set(sessionCookie, '', { ...cookieOptions, maxAge: 0 });
@@ -131,14 +137,20 @@ export async function POST(request: NextRequest, { params }: Context) {
     if (path.length) throw notFound();
     const user = identity(request);
     const input = await readAction(request);
-    const result = await change((state, leads) => apply(state, withRole(user, leads), input, leads));
-    if (input.action === 'invite' && result) {
+    const result = await change((state, leads) => {
+      const actor = withRole(user, leads);
+      return { value: apply(state, actor, input, leads), lead: actor.lead };
+    });
+    if (result.lead && ['launch', 'sample', 'invite'].includes(String(input.action))) {
+      await registerSchedule();
+    }
+    if (input.action === 'invite' && result.value) {
       try {
-        return json({ delivery: await invitationDelivery(result) });
+        return json({ delivery: await invitationDelivery(result.value) });
       } catch {
         return json({ delivery: 'queued' });
       }
     }
-    return json({ result });
+    return json({ result: result.value });
   } catch (error) { return handleError(error); }
 }

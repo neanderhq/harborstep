@@ -9,7 +9,9 @@ try {
     const unresolved = state.mail.filter(row =>
       row.kind === 'reminder' && !row.sent && row.reminderAttemptedAt && row.reminderAttemptedAt < cutoff);
     console.log(JSON.stringify(unresolved.map(row => ({
-      id: row.id, providerKey: 'harborstep-' + row.id, recipient: row.to, firstAttemptAt: row.reminderAttemptedAt,
+      id: row.id, provider: row.mailProvider ?? 'historical',
+      providerReference: row.mailProvider === 'ses' ? row.id : 'harborstep-' + row.id,
+      recipient: row.to, firstAttemptAt: row.reminderAttemptedAt,
     })), null, 2));
   } else if (command === 'resolve' && /^[a-f0-9]{64}$/.test(mailId ?? '') && outcome && evidence && !extra.length) {
     await change(state => reconcileReminder(state, mailId, outcome, evidence, acceptedAt));

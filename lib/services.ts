@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { Pool } from 'pg';
+import { SESv2Client, SendEmailCommand } from '@aws-sdk/client-sesv2';
 import { AppError, currentRecipient, date, deferMail, digest, id, mailCutoff, pendingMail, projectFor, taskFor } from './workflow.ts';
 import type { Actor, Lead, Mail, Owner, Workspace } from './workflow.ts';
 
@@ -109,107 +110,115 @@ function eligibleReminder(mail: Mail, state: Workspace, leads: Lead[], now: Date
 }
 
 function deliverableMail(mail: Mail, state: Workspace, leads: Lead[], now: Date) {
-  return pendingMail(mail, mailCutoff(now)) &&
-    (mail.kind !== 'reminder' || eligibleReminder(mail, state, leads, now));
+  return pendingMail(mail, mailCutoff(now)) && !mail.superseded &&
+    !mail.reminderAttemptedAt && !mail.invitationAttemptedAt &&
+    (!mail.payload || mail.mailProvider === 'ses') &&
+    (mail.kind === 'invitation'
+      ? state.invites.some(invite => invite.project === mail.project && invite.email === mail.to &&
+          !invite.redeemed && invite.expires > now.toISOString() && mail.token && invite.digest === digest(mail.token))
+      : eligibleReminder(mail, state, leads, now));
+}
+
+function sesPayload(mail: Mail, projectName: string) {
+  const { subject, text, html } = mailMessage(mail, projectName);
+  const part = (value: string) => ({ Data: value, Charset: 'UTF-8' });
+  return JSON.stringify({
+    FromEmailAddress: setting('NEANDER_EMAIL_FROM'),
+    ConfigurationSetName: setting('AWS_SES_CONFIGURATION_SET'),
+    Destination: { ToAddresses: [mail.to] },
+    Content: { Simple: { Subject: part(subject), Body: { Text: part(text), Html: part(html) } } },
+    EmailTags: [{ Name: 'harborstep-delivery', Value: mail.id }],
+  });
 }
 
 export async function deliver(batchSize = 20, messageId?: string) {
-  const now = new Date();
   const { state, leads } = await read();
-  const candidates = state.mail.filter(item => deliverableMail(item, state, leads, now) &&
-    (!messageId || item.id === messageId));
+  const now = new Date();
+  const candidates = state.mail.filter(item => (!messageId || item.id === messageId) &&
+    deliverableMail(item, state, leads, now));
   const attempted = new Set<string>();
   let sent = 0;
   let failed = 0;
   for (const candidate of candidates.slice(0, batchSize)) {
     attempted.add(candidate.id);
-    let handoffKey: string | undefined;
-    let firstHandoffRejected = false;
+    const client = new SESv2Client({ region: setting('AWS_REGION'), maxAttempts: 1 });
+    const key = id();
+    let claimed = false;
+    let rejected = false;
     try {
-      // Persist the exact provider body before the first attempt so retries can reuse its key.
-      const payload = await change((current, leads) => {
-        const mail = current.mail.find(item => item.id === candidate.id && pendingMail(item, mailCutoff(new Date())));
-        if (!mail || (mail.reminderHandoff && mail.reminderHandoff.expires > new Date().toISOString())) return;
-        const project = current.projects.find(item => item.id === mail.project);
+      // Resolve runtime credentials before recording an attempt.
+      await client.config.credentials();
+      const payload = await change((workspace, currentLeads) => {
+        const time = new Date();
+        const mail = workspace.mail.find(item => item.id === candidate.id);
+        if (!mail || !deliverableMail(mail, workspace, currentLeads, time)) return;
+        const project = workspace.projects.find(item => item.id === mail.project);
         if (!project) return;
-        if (mail.kind === 'reminder') {
-          if (!eligibleReminder(mail, current, leads, new Date())) return;
-          mail.privateReminder = true;
-        }
-        mail.payload ??= JSON.stringify({
-          from: setting('HARBORSTEP_MAIL_FROM'), to: [mail.to], ...mailMessage(mail, project.name),
-        });
+        mail.payload ??= sesPayload(mail, project.name);
+        mail.mailProvider = 'ses';
+        if (mail.kind === 'reminder') mail.privateReminder = true;
         return mail.payload;
       });
       if (!payload) continue;
-      const authorization = `Bearer ${setting('RESEND_API_KEY')}`;
-      let firstHandoff = false;
-      if (candidate.kind === 'reminder') {
-        const key = id();
-        handoffKey = key;
-        // Claim through the same revision check as task edits, then send while reassignment is fenced.
-        const handoff = await change((workspace, leads) => {
-          const time = new Date();
-          const queued = workspace.mail.find(item => item.id === candidate.id);
-          if (!queued || !deliverableMail(queued, workspace, leads, time) ||
-            (queued.reminderHandoff && queued.reminderHandoff.expires > time.toISOString())) return;
-          const expires = new Date(time.getTime() + 60_000).toISOString();
-          const first = !queued.reminderAttemptedAt;
-          // A retry lease can expire. Unconfirmed acceptance must still fence reassignment and new provider keys.
-          queued.reminderAttemptedAt ??= time.toISOString();
-          queued.reminderHandoff = { key, expires };
-          return { expires, first };
-        });
-        if (!handoff) continue;
-        firstHandoff = handoff.first;
-        // Leave the full integration timeout before the lease can expire.
-        if (Date.parse(handoff.expires) - Date.now() < integrationTimeout) {
-          firstHandoffRejected = firstHandoff;
-          throw new AppError(409, 'Reminder handoff expired.');
-        }
-      }
-      const response = await integrationResponse('https://api.resend.com/emails', {
-        method: 'POST',
-        headers: {
-          Authorization: authorization, 'Content-Type': 'application/json',
-          'Idempotency-Key': `harborstep-${candidate.id}`,
-        },
-        body: payload,
+      const lease = await change((workspace, currentLeads) => {
+        const time = new Date();
+        const mail = workspace.mail.find(item => item.id === candidate.id);
+        if (!mail || mail.payload !== payload || !deliverableMail(mail, workspace, currentLeads, time)) return;
+        const expires = time.getTime() + 60_000;
+        mail.reminderHandoff = { key, expires: new Date(expires).toISOString() };
+        if (mail.kind === 'reminder') mail.reminderAttemptedAt = time.toISOString();
+        else mail.invitationAttemptedAt = time.toISOString();
+        return expires;
       });
-      if (!response.ok) {
-        // A rejected retry cannot establish the outcome of an earlier ambiguous request.
-        firstHandoffRejected = firstHandoff && [400, 401, 403, 422, 429].includes(response.status);
-        throw new AppError(502, 'The mail service did not accept the request.');
+      if (!lease) continue;
+      claimed = true;
+      if (lease - Date.now() < integrationTimeout) {
+        rejected = true;
+        throw new AppError(409, 'Mail handoff expired.');
       }
-      const accepted = await response.json() as { id?: string };
-      if (!accepted.id) throw new AppError(502, 'The mail service did not confirm acceptance.');
+      let providerMessageId: string | undefined;
+      try {
+        const accepted = await client.send(new SendEmailCommand(JSON.parse(payload)),
+          { abortSignal: AbortSignal.timeout(integrationTimeout) });
+        providerMessageId = accepted.MessageId;
+      } catch (error) {
+        const status = (error as { $metadata?: { httpStatusCode?: number } } | null)?.$metadata?.httpStatusCode;
+        rejected = status !== undefined && [400, 401, 403, 404, 422, 429].includes(status);
+        throw error;
+      }
+      if (!providerMessageId) throw new AppError(502, 'The mail service did not confirm acceptance.');
       const saved = await change(workspace => {
         const row = workspace.mail.find(item => item.id === candidate.id);
-        if (!row || (handoffKey && row.reminderHandoff?.key !== handoffKey)) return false;
+        if (row?.reminderHandoff?.key !== key) return false;
         row.sent = new Date().toISOString();
+        row.providerMessageId = providerMessageId;
         delete row.token;
         delete row.payload;
         delete row.reminderHandoff;
         delete row.reminderAttemptedAt;
+        delete row.invitationAttemptedAt;
         return true;
       });
       if (saved) sent++;
     } catch {
-      // Rotate failures behind other pending recipients without changing the provider key.
       failed++;
       try {
         await change(workspace => {
           const row = workspace.mail.find(item => item.id === candidate.id);
-          if (row?.reminderHandoff && row.reminderHandoff.key !== handoffKey) return;
-          if (row) {
+          if (!row || (row.reminderHandoff && row.reminderHandoff.key !== key)) return;
+          if (claimed) {
             delete row.reminderHandoff;
-            if (firstHandoffRejected) delete row.reminderAttemptedAt;
+            // SES has no idempotency key. Only a confirmed rejection can be sent again.
+            if (rejected) {
+              delete row.reminderAttemptedAt;
+              delete row.invitationAttemptedAt;
+            }
           }
           deferMail(workspace, candidate.id);
         });
-      } catch {
-        // The failed message is still pending. Continue attempting the current batch.
-      }
+      } catch { /* The attempt record still prevents duplicate handoffs. */ }
+    } finally {
+      client.destroy();
     }
   }
   const latest = await read();
@@ -220,7 +229,7 @@ export async function deliver(batchSize = 20, messageId?: string) {
     if (messageId && mail.id !== messageId) continue;
     if (deliverableMail(mail, latest.state, latest.leads, checkedAt)) {
       if (!attempted.has(mail.id)) remaining++;
-    } else if (!mail.sent && mail.reminderAttemptedAt) {
+    } else if (!mail.sent && (mail.reminderAttemptedAt || mail.invitationAttemptedAt)) {
       unconfirmed++;
     }
   }

@@ -13,11 +13,12 @@ features:
   - Milestones, task owners and dependencies
   - Customer invitations and assigned work
   - Private evidence and task comments
-  - Overdue work and go-live checks
+  - Managed due-task reminders and go-live checks
 included:
   - Harborstep onboarding workspace
   - PostgreSQL schema
   - Fictional reusable onboarding plan
+  - Managed sign-in and private storage
 thumbnail: .neander/thumbnail.png
 commands:
   install: [pnpm, install, --frozen-lockfile]

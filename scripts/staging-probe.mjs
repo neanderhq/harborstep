@@ -7,6 +7,7 @@ import { deploymentIdentity, evidenceId, identityInventory, verifyEmailRecord, v
   verifyReminderTick, verifyRestartOperation } from './staging-evidence.mjs';
 
 const environment = process.env.HARBORSTEP_PROBE_ENVIRONMENT;
+const controlledRetry = process.env.HARBORSTEP_PROBE_CONTROLLED_RETRY === '1';
 const source = process.env.HARBORSTEP_PROBE_SOURCE;
 const origin = process.env.HARBORSTEP_PROBE_ORIGIN;
 const cedarEmail = process.env.HARBORSTEP_PROBE_CEDAR_EMAIL?.toLowerCase();
@@ -28,7 +29,7 @@ const checks = {
   'go-live': 'unverified', 'portal-privacy': 'unverified', 'scheduled-reminders': 'unverified',
   'contact-evidence-and-comment': 'unverified', 'phone-layout-smoke': 'unverified',
   'app-first-invitation-email': 'unverified', 'app-replacement-invitation-email': 'unverified',
-  'app-reminder-email': 'unverified', 'oidc-email-inventory': 'unverified',
+  'app-reminder-email': 'unverified', 'identity-email-inventory': 'unverified',
   'replacement-invitation-redemption': 'unverified', 'expired-invitation-recovery': 'unverified',
   'wrong-account-invitation': 'unverified', 'same-revision-restart': 'unverified',
   'private-note-after-transfer': 'unverified', 'stationary-lead-readiness': 'unverified',
@@ -194,7 +195,7 @@ try {
   assert.notEqual(initial.actor.email, cedarEmail);
   assert.notEqual(initial.actor.email, valeEmail);
   verifyFreshWorkspace(initial);
-  await confirm('Confirm automatic reminder ticks are isolated for this disposable workspace until the controlled reminder phase.');
+  if (controlledRetry) await confirm('Confirm automatic reminder ticks are isolated for this disposable workspace until the controlled reminder phase.');
   checks[step] = 'passed';
 
   step = 'plans-projects-and-overdue';
@@ -475,24 +476,26 @@ try {
   checks[step] = 'passed';
   step = 'scheduled-reminders';
   await currentOwner.goto(origin + '/?project=' + cedar.id);
-  const reminderDate = new Date().toISOString().slice(0, 10);
-  await confirm('Confirm both task reminders have zero matching deliveries to either inbox and keep the three invocations on the same UTC date.');
-  await reminderTick('initial', reminderDate, 'Use the staging provider’s failure control to temporarily reject only the reminder for the Cedar task to Vale ' +
-    'before acceptance. Run the managed scheduler and wait for the unaffected Vale task reminder to reach Cedar.');
-  await reminderTick('retry', reminderDate, 'Restore delivery to Vale, let the managed scheduler retry, and wait for the Cedar task reminder to reach Vale.');
-  await reminderTick('repeat', reminderDate, 'Run the managed tick again and check both controlled inboxes for duplicate deliveries.');
-  await confirm('Open the delivered reminders in the corresponding Vale-for-Cedar and Cedar-for-Vale browsers.');
-  const reminder = new URL(currentOwner.url());
-  assert.equal(reminder.origin, origin);
-  assert.equal(reminder.searchParams.get('project'), cedar.id);
-  assert.equal(reminder.searchParams.get('task'), approval.id);
-  assert.equal((await (await get(currentOwner, '/projects/' + cedar.id)).json()).tasks[0].id, approval.id);
-  const otherReminder = new URL(otherOwner.url());
-  assert.equal(otherReminder.origin, origin);
-  assert.equal(otherReminder.searchParams.get('project'), vale.id);
-  assert.equal(otherReminder.searchParams.get('task'), otherTask.id);
-  assert.equal((await readProject(otherOwner, vale)).tasks[0].id, otherTask.id);
-  checks[step] = 'operator-evidence-recorded';
+  if (controlledRetry) {
+    const reminderDate = new Date().toISOString().slice(0, 10);
+    await confirm('Confirm both task reminders have zero matching deliveries to either inbox and keep the three invocations on the same UTC date.');
+    await reminderTick('initial', reminderDate, 'Use the staging provider’s failure control to temporarily reject only the reminder for the Cedar task to Vale ' +
+      'before acceptance. Run the managed scheduler and wait for the unaffected Vale task reminder to reach Cedar.');
+    await reminderTick('retry', reminderDate, 'Restore delivery to Vale, let the managed scheduler retry, and wait for the Cedar task reminder to reach Vale.');
+    await reminderTick('repeat', reminderDate, 'Run the managed tick again and check both controlled inboxes for duplicate deliveries.');
+    await confirm('Open the delivered reminders in the corresponding Vale-for-Cedar and Cedar-for-Vale browsers.');
+    const reminder = new URL(currentOwner.url());
+    assert.equal(reminder.origin, origin);
+    assert.equal(reminder.searchParams.get('project'), cedar.id);
+    assert.equal(reminder.searchParams.get('task'), approval.id);
+    assert.equal((await (await get(currentOwner, '/projects/' + cedar.id)).json()).tasks[0].id, approval.id);
+    const otherReminder = new URL(otherOwner.url());
+    assert.equal(otherReminder.origin, origin);
+    assert.equal(otherReminder.searchParams.get('project'), vale.id);
+    assert.equal(otherReminder.searchParams.get('task'), otherTask.id);
+    assert.equal((await readProject(otherOwner, vale)).tasks[0].id, otherTask.id);
+    checks[step] = 'operator-evidence-recorded';
+  }
 
   step = 'stationary-lead-readiness';
   const reviewAddress = origin + '/?project=' + cedar.id + '&task=' + review.id;
@@ -551,10 +554,10 @@ try {
   await recordEmail(step, 'the numbered replacement Harborstep invitation capture', true, { project: cedar.name, recipient: cedarEmail });
   step = 'app-reminder-email';
   await recordEmail(step, 'the Harborstep due-task reminder capture', true, { project: cedar.name, recipient: valeEmail });
-  step = 'oidc-email-inventory';
+  step = 'identity-email-inventory';
   const inventory = await recordEmail(step, 'the configured identity message inventory', false);
   for (const [kind, disposition] of inventory ? identityInventory(inventory.inventory) : []) {
-    step = 'oidc-message-' + kind;
+    step = 'identity-message-' + kind;
     checks[step] = 'unverified';
     const sendsMail = disposition === 'mail';
     await recordEmail(step, sendsMail ? `the managed identity ${kind} capture or reviewed template with matching absolute HTML and text links` :

@@ -1,10 +1,10 @@
 # Harborstep PR evidence
 
-Reviewed scope is Harborstep issue #90. The app identity and scenario names come from the supplied brief. OnRamp is the behavioral benchmark. The supplied evidence register has zero findings, and the open reference question `reference-flow` still covers `go-live` and `portal-privacy`. A dated public demo or public docs can clarify the benchmark behavior. Reference coverage does not grade the implementation.
+Harborstep's acceptance journeys cover workspace setup, onboarding plans, collaboration, private evidence, scheduled reminders and go-live.
 
 ## Prior acceptance observations
 
-The starter provenance is recorded in [starter-provenance.json](starter-provenance.json). A committed app SHA and managed deployment source mapping are pending operator verification. The runtime and test source fingerprint is `3a5731dea52eae155e6040de5114badf2fc2c9afc7d44786c6d7ca75da9fdd7c` (SHA-256 of the sorted content-hash manifest for app, library, migration, runtime configuration, scripts and tests).
+The starter provenance is recorded in [starter-provenance.json](starter-provenance.json). Record the candidate source SHA and deployment identity when running managed verification.
 
 | Journey or check | Expected observation | Local | Managed preview | Staging Publish |
 | --- | --- | --- | --- | --- |
@@ -16,20 +16,19 @@ The starter provenance is recorded in [starter-provenance.json](starter-provenan
 | Same-revision restart | Sign in again after a supported restart and compare the saved comment, file record and download bytes. Check signed-out and cross-contact access. | Unverified | Unverified | Unverified |
 | Reminder reassignment | Scheduled job sends to the current owner, and delivered link returns to the correct environment and task | Unverified | Unverified | Unverified |
 | Unverified or mismatched identity, expired invitation and reuse | Reject an unverified account, deny a mismatched recipient or subject, and restrict expired or reused links | Unverified | Unverified | Unverified |
-| Email inventory and rendering | Review Harborstep invitation and reminder HTML/plain text, sender, link destination and phone rendering. Identify and exercise applicable OIDC verification or recovery emails. | Unverified | Unverified | Unverified |
+| Email inventory and rendering | Review Harborstep invitation and reminder HTML/plain text, sender, link destination and phone rendering. Inspect the native Identity Platform sign-in link, which verifies the address and also serves repeat sign-in. | Unverified | Unverified | Unverified |
 | Capacity for teams of up to 200 | Exercise an isolated team of 200 with normal reads, writes and concurrent assignment changes | Unverified | Unverified | Unverified |
 | Browser usability and accessibility | Check all states across desktop/tablet/phone sizes, keyboard, axe and independent visual review | Incomplete | Unverified | Unverified |
 
 Local readiness is **incomplete**. Managed preview and staging Publish readiness are **unverified**. Public release is outside this task.
 
-- **Passed:** the 12 existing Python policy tests. The workspace omits a system temporary directory, so the run used a temporary directory under ignored `node_modules`, which the starter's generated-project test excludes when copying the tree.
-- **Isolated logic check:** all seven workflow acceptance cases passed in a V8 harness after stripping type annotations and substituting deterministic crypto functions. Both browser scripts parsed. The pinned Node runner and browser execution are still unverified.
-- **Unverified:** Node acceptance tests in [harborstep.test.mjs](../tests/harborstep.test.mjs), TypeScript, ESLint, Next.js production build and the container/browser smoke. This workspace has no runnable pinned Node, pnpm or Docker. The package registry is unreachable. Run normal CI on the app PR and record its exact source. The independent visual review and axe scans are pending. The UI foundation gap and native-control path are recorded in [the stack decision](architecture/stack-decision.md).
-- **Unverified:** the integrated Neon HTTPS, OIDC callback, Resend delivery, Cloud Scheduler and workload-identity operations. No managed environments or controlled inboxes were available for verification. Validate the bindings and run the probe independently against fresh managed preview and staging Publish.
+- **Passed locally:** 12 Python repository policy tests and static checks of the service declarations, template cover, migration input paths and lockfile references.
+- **Pending CI:** frozen install, application tests including disposable PostgreSQL migration and seed, TypeScript, ESLint, audit, Next.js build and container/browser checks. The local environment lacked Node, pnpm, PostgreSQL server tools and Docker.
+- **Pending managed verification:** Exercise the [headless certifier](../.neander/certify.mjs) in disposable staging. The manual probe below covers separate contact accounts, same-revision restart and inbox rendering. Independent visual review and accessibility scans are pending.
 
 ## Probe handoff
 
-In each environment, start from the template initializer with a registered controlled lead, separate controlled Cedar and Vale inboxes, and the operator-verified deployment SHA. The initializer creates one fictional reusable plan and zero projects. Isolate automatic scheduler ticks before beginning the probe and run the three controlled invocations on the same UTC day. The retry journey requires a staging provider control that can temporarily reject one reminder before acceptance while leaving other sends intact. With the pinned Node and Chromium installed, set these probe inputs and run `pnpm probe:staging`.
+In each environment, start from the template initializer with a verified first-publisher lead, separate controlled Cedar and Vale inboxes, and the operator-verified deployment SHA. The initializer creates one fictional reusable plan and zero projects. For the controlled retry branch, isolate the managed schedule in the disposable deployment and use an authorized provider test control that can reject one submission before acceptance. The protocol fixture covers that branch when the control is unavailable. Collect inbox evidence on one UTC date. With the pinned Node and Chromium installed, set these probe inputs and run `pnpm probe:staging`.
 
 | Input | Value |
 | --- | --- |
@@ -39,6 +38,7 @@ In each environment, start from the template initializer with a registered contr
 | `HARBORSTEP_PROBE_DEPLOYMENT_RECORD` | Local JSON record for the deployment identity, reviewed against the control plane before the run |
 | `HARBORSTEP_PROBE_ORIGIN` | Environment HTTPS origin |
 | `HARBORSTEP_PROBE_CEDAR_EMAIL`, `HARBORSTEP_PROBE_VALE_EMAIL` | Controlled contact addresses |
+| `HARBORSTEP_PROBE_CONTROLLED_RETRY` | Set to `1` only when the disposable deployment has an authorized provider rejection control |
 
 The probe opens separate browser sessions. Operators complete ordinary managed sign-in, open real delivered invitation and reminder links in the correct probe browser, and trigger or observe the managed schedule. Before the run, record the `id`, `deploymentId`, `origin`, `environment`, `source` and `imageDigest` from the reviewed deployment evidence. Use a full SHA-256 image digest prefixed with `sha256:`.
 
@@ -52,9 +52,9 @@ The probe checks the seeded baseline before creating run-prefixed records. It wr
 
 | Actual sender | Message kinds | Evidence to collect |
 | --- | --- | --- |
-| Harborstep through Resend | First invitation and numbered replacement | Controlled inbox capture or sanitized send payload. Verify project and recipient context, the latest link and expiry recovery. |
-| Harborstep through Resend | Due-task reminder | Controlled inbox capture or sanitized send payload. Verify the current recipient and correct task destination. |
-| Managed OIDC identity provider | Sign-in, verification or recovery where configured | Confirm the provider's configured message inventory, including any additional kinds. Retain equivalent provider-template evidence or an inbox capture for each kind. Record provider evidence for any kind that does not send email. |
+| Harborstep through managed SES | First invitation and numbered replacement | Controlled inbox capture or sanitized send payload. Verify project and recipient context, the latest link and expiry recovery. |
+| Harborstep through managed SES | Due-task reminder | Controlled inbox capture or sanitized send payload. Verify the current recipient and correct task destination. |
+| Managed Identity Platform | Sign-in, verification or recovery where configured | Confirm the provider's configured message inventory, including any additional kinds. Retain equivalent provider-template evidence or an inbox capture for each kind. Record provider evidence for any kind that does not send email. |
 
 For each applicable message, compare the subject and recipient context and verify
 that HTML and plain text use equivalent absolute action URLs for that environment.
@@ -66,7 +66,7 @@ has `id`, `kind` (the probe check name), `sourceEvidence`, `deployment` (the
 same identity fields as above) and `type` (`inbox-capture`,
 `provider-template` or `provider-configuration`). For the identity inventory,
 include the full `inventory` string, for example
-`sign-in:none,verification:mail,recovery:mail`. A record for an individual
+`sign-in:mail,verification:none,recovery:none`. A record for an individual
 identity kind includes its `disposition` (`mail` or `none`).
 
 For mail, add `sender`, `subject`, and the hexadecimal SHA-256 digests of the
@@ -78,8 +78,7 @@ each width keyed by `375` and `640`, with `id`, email client `name`, numeric
 `width`, and booleans `imagesDisabled`, `wraps`, `focus` and `touchTarget`.
 The probe records matching reviews as operator evidence.
 
-The probe also requires
-evidence for the first managed tick, retry and repeated tick. It checks that the
+The controlled retry branch requires evidence for the first managed tick, retry and repeated tick. It checks that the
 already-open Overdue view shows both new owners, counts both tasks against both
 inboxes for each tick, and opens both actual reminder links.
 The Cedar probe waits for delivery of the first invitation, issues update 1 and
