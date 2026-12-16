@@ -87,6 +87,15 @@ test('the declared seed command migrates and safely retries on isolated PostgreS
     await initialize();
     assert.deepEqual(await workspace(), { ...baseline, plans: [{ ...baseline.plans[0], name: 'Saved edit' }] });
 
+    const publisherClaims = await database.query(`
+      INSERT INTO harborstep_leads (email, name, subject, first_publisher)
+      VALUES ('first@example.invalid', 'First publisher', 'first', true),
+        ('competing@example.invalid', 'Competing publisher', 'competing', true)
+      ON CONFLICT DO NOTHING RETURNING email
+    `);
+    assert.equal(publisherClaims.rowCount, 1);
+    assert.equal((await database.query('SELECT email FROM harborstep_leads WHERE first_publisher')).rowCount, 1);
+
     // Recreate the pre-UID schema in the same isolated database and exercise the upgrade.
     await database.query(`
       DROP TABLE __drizzle_migrations;

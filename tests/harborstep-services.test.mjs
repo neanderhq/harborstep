@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import { test } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Pool } from 'pg';
 import { SendEmailCommand, SESv2Client } from '@aws-sdk/client-sesv2';
 import { CreateScheduleCommand, SchedulerClient } from '@aws-sdk/client-scheduler';
@@ -32,10 +33,11 @@ async function workspaceRoute() {
     export const afterTasks = [];
     export const after = task => afterTasks.push(task);
   `);
-  const route = new URL('../app/api/workspace/[[...path]]/route.ts', import.meta.url).href;
+  const routePath = fileURLToPath(new URL('../app/api/workspace/[[...path]]/route.ts', import.meta.url));
   const hooks = registerHooks({
     resolve(specifier, context, resolve) {
-      if (context.parentURL === route) {
+      // Node can normalize the brackets in the catch-all route's file URL.
+      if (context.parentURL?.startsWith('file:') && fileURLToPath(context.parentURL) === routePath) {
         if (specifier === 'next/server') return { url: fixture, shortCircuit: true };
         if (specifier.startsWith('.')) return resolve(specifier + '.ts', context);
       }
@@ -43,7 +45,7 @@ async function workspaceRoute() {
     },
   });
   try {
-    const { GET, POST } = await import(route);
+    const { GET, POST } = await import(pathToFileURL(routePath).href);
     const { NextRequest, afterTasks } = await import(fixture);
     const call = (path, { query = '', actor, headers, data } = {}) => {
       const request = new NextRequest(appOrigin + '/api/workspace/' + path + query, {
@@ -623,6 +625,51 @@ test('after a 23-hour outage the invitation is visible to the lead for resend an
   assert.deepEqual(snapshot(fixture.workspace(), lead, [lead]).projects[0].failedInvitations, []);
 });
 
+for (const kind of ['legacy payload', 'SES timeout']) {
+  test(`a stranded invitation with a ${kind} requires an explicit numbered replacement`, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-10-01T12:00:00Z') });
+    const state = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
+    const recipient = { email: 'new@example.test', name: 'New contact', subject: 'new' };
+    const invite = { action: 'invite', project: 'project', email: recipient.email };
+    const original = apply(state, lead, { ...invite, inviteKey: 'first' }, [lead]);
+    const [mail] = state.mail;
+    const token = mail.token;
+    if (kind === 'legacy payload') mail.payload = '{"historical":true}';
+    const fixture = mailFixture(t, state, {
+      send(payload) {
+        if (kind === 'SES timeout' && payload.text.includes('invite=' + token)) {
+          throw new DOMException('Fixture request timed out', 'TimeoutError');
+        }
+      },
+    });
+    const { call } = await workspaceRoute();
+    const response = await invitationDelivery(original);
+    assert.equal(response, 'unconfirmed');
+    const leadSnapshot = await call('projects/project', { actor: lead });
+    assert.equal(leadSnapshot.status, 200);
+    assert.deepEqual((await leadSnapshot.json()).failedInvitations, [recipient.email]);
+    assert.deepEqual(snapshot(fixture.workspace(), { email: former, subject: 'former' }, [lead])
+      .projects[0].failedInvitations, []);
+    assert.equal((await deliver()).sent, 0);
+    assert.equal(await invitationDelivery(original), 'unconfirmed');
+    assert.deepEqual(fixture.requests.map(request => request.key), kind === 'legacy payload' ? [] : [original]);
+    assert.equal(fixture.accepted.size, 0);
+
+    const replacement = await change((workspace, leads) => apply(workspace, lead, { ...invite, inviteKey: 'replace' }, leads));
+    const freshToken = fixture.workspace().mail[0].token;
+    assert.notEqual(freshToken, token);
+    assert.equal(await invitationDelivery(replacement), 'accepted');
+    assert.equal(await invitationDelivery(original), 'superseded');
+    const delivered = JSON.parse(fixture.accepted.get(replacement));
+    assert.deepEqual(delivered.to, [recipient.email]);
+    assert.match(delivered.subject, /Updated onboarding invitation 1/);
+    assert.ok(delivered.text.includes('invite=' + freshToken));
+    await assert.rejects(change((workspace, leads) => apply(workspace, recipient, { action: 'redeem', token }, leads)), { status: 410 });
+    assert.equal(await change((workspace, leads) => apply(workspace, recipient, { action: 'redeem', token: freshToken }, leads)), 'project');
+    assert.deepEqual(snapshot(fixture.workspace(), lead, [lead]).projects[0].failedInvitations, []);
+  });
+}
+
 test('an invitation replaced during provider acceptance reports supersession and labels the working link', async t => {
   const state = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
   const atProvider = Promise.withResolvers();
@@ -785,6 +832,7 @@ test('evidence retry after a committed save returns the original attachment and 
 
 test('publisher claim requires a verified managed tenant account and signs a distinct subject', async t => {
   environment(t);
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-10-01T12:00:00Z') });
   const endpoint = 'https://platform.example.test/cloud/auth/first-publisher';
   process.env.NEANDER_AUTH_FIRST_PUBLISHER_URL = endpoint;
   t.after(() => { delete process.env.NEANDER_AUTH_FIRST_PUBLISHER_URL; });
@@ -795,13 +843,18 @@ test('publisher claim requires a verified managed tenant account and signs a dis
   let tenant = 'fixture-tenant';
   let roster = [];
   let mail = 0;
-  const fixtureState = { plans: [], projects: [], invites: [], mail: [] };
+  let slow = false;
+  let publisherExchanges = 0;
+  let claimsWritten = 0;
+  const fixtureState = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
   t.mock.method(Pool.prototype, 'query', async (query, values) => {
     if (query.startsWith('SELECT')) {
       return { rows: [{ data: JSON.stringify(fixtureState), revision: '0', leads: JSON.stringify(roster) }] };
     }
     assert.match(query, /ON CONFLICT DO NOTHING/);
+    assert.match(query, /WHERE NOT EXISTS \(SELECT 1 FROM harborstep_leads\)/);
     assert.equal(values[0], publisher);
+    claimsWritten++;
     if (!roster.length) roster = [{ email: publisher, name: values[1], subject: values[2] }];
     return { rows: [] };
   });
@@ -809,10 +862,12 @@ test('publisher claim requires a verified managed tenant account and signs a dis
     const url = new URL(target);
     if (url.hostname === 'metadata.google.internal') {
       assert.equal(url.searchParams.get('audience'), endpoint);
+      if (slow) t.mock.timers.tick(7_000);
       return new Response('fixture-identity');
     }
     if (url.href === endpoint) {
       assert.equal(new Headers(options.headers).get('Authorization'), 'Bearer fixture-identity');
+      if (slow) t.mock.timers.tick(10_000);
       return Response.json({ email: publisher });
     }
     assert.equal(url.origin, identityOrigin);
@@ -826,6 +881,11 @@ test('publisher claim requires a verified managed tenant account and signs a dis
       return Response.json({});
     }
     if (url.pathname.endsWith(':signInWithEmailLink')) {
+      if (slow) {
+        assert.equal(payload.oobCode, 'first-publisher-code');
+        publisherExchanges++;
+        t.mock.timers.tick(7_000);
+      }
       address = payload.email;
       const localId = 'uid-for-' + address;
       const claims = Buffer.from(JSON.stringify({
@@ -834,6 +894,7 @@ test('publisher claim requires a verified managed tenant account and signs a dis
       return Response.json({ idToken: 'header.' + claims + '.signature', localId });
     }
     assert.ok(url.pathname.endsWith(':lookup'));
+    if (slow) t.mock.timers.tick(7_000);
     assert.match(payload.idToken, /^header\.[\w-]+\.signature$/);
     return Response.json({ users: [{ localId: 'uid-for-' + address, email: address, emailVerified: verified }] });
   });
@@ -849,7 +910,22 @@ test('publisher claim requires a verified managed tenant account and signs a dis
   tenant = 'fixture-tenant';
   const outsider = await redeemSignInLink({ email: stranger, code: 'fixture' });
   assert.deepEqual(roster, []);
-  const first = await redeemSignInLink({ email: publisher, code: 'fixture' });
+  const { call } = await workspaceRoute();
+  slow = true;
+  const started = Date.now();
+  const query = '?project=project&task=task';
+  const response = await call('auth/redeem', { query, data: { email: publisher, code: 'first-publisher-code' } });
+  assert.equal(Date.now() - started, 31_000);
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { signedIn: true, destination: appOrigin + '/' + query });
+  const cookie = response.cookies.get('__Host-harborstep').value;
+  const first = session(cookie);
+  const opened = await call('projects/project', { headers: { Cookie: '__Host-harborstep=' + cookie } });
+  assert.equal(opened.status, 200);
+  assert.equal((await opened.json()).tasks[0].id, 'task');
+  assert.equal(publisherExchanges, 1);
+  assert.equal(claimsWritten, 1);
+  assert.equal(roster.length, 1);
   assert.equal(roster[0].subject, first.subject);
   assert.notEqual(first.subject, outsider.subject);
   assert.deepEqual(session(sessionValue(first)), first);
@@ -884,7 +960,12 @@ test('fresh contacts can sign in before an invitation expires or is superseded',
     const message = await change((workspace, leads) => apply(workspace, lead, { action: 'invite', project, email }, leads));
     return fixture.workspace().mail.find(row => row.id === message).token;
   };
-  const request = (email, invite) => sendSignInLink({ email }, destination(new URLSearchParams({ invite })));
+  const { call } = await workspaceRoute();
+  const request = async (email, invite) => {
+    const response = await call('auth/link', { query: '?invite=' + invite, data: { email } });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { accepted: true });
+  };
   const cedarActor = { email: former, subject: 'cedar-contact' };
   const valeActor = { email: current, subject: 'vale-contact' };
   const cedarFirst = await invite(cedar.id, former);
@@ -893,6 +974,7 @@ test('fresh contacts can sign in before an invitation expires or is superseded',
   await change(workspace => {
     workspace.invites.find(row => row.digest === digest(valeFirst)).expires = new Date(0).toISOString();
   });
+  await request(current, valeFirst);
   const redeem = (actor, token) => change((workspace, leads) => apply(workspace, actor, { action: 'redeem', token }, leads));
   await assert.rejects(redeem(valeActor, valeFirst), { status: 410, message: /ask your project lead/i });
   assert.equal(await redeem(valeActor, await invite(vale.id, current)), vale.id);

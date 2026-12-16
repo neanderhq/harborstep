@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { Pool } from 'pg';
 import { SESv2Client, SendEmailCommand } from '@aws-sdk/client-sesv2';
-import { AppError, currentRecipient, date, deferMail, digest, id, mailCutoff, pendingMail, projectFor, taskFor } from './workflow.ts';
+import { AppError, currentRecipient, date, deferMail, digest, id, invitationHandoffUnconfirmed, mailCutoff, pendingMail, projectFor, taskFor } from './workflow.ts';
 import type { Actor, Lead, Mail, Owner, Workspace } from './workflow.ts';
 
 const integrationTimeout = 12_000;
@@ -111,12 +111,12 @@ function eligibleReminder(mail: Mail, state: Workspace, leads: Lead[], now: Date
 
 function deliverableMail(mail: Mail, state: Workspace, leads: Lead[], now: Date) {
   return pendingMail(mail, mailCutoff(now)) && !mail.superseded &&
-    !mail.reminderAttemptedAt && !mail.invitationAttemptedAt &&
-    (!mail.payload || mail.mailProvider === 'ses' || (mail.kind === 'reminder' && !mail.reminderHandoff)) &&
     (mail.kind === 'invitation'
-      ? state.invites.some(invite => invite.project === mail.project && invite.email === mail.to &&
+      ? !invitationHandoffUnconfirmed(mail) &&
+        state.invites.some(invite => invite.project === mail.project && invite.email === mail.to &&
           !invite.redeemed && invite.expires > now.toISOString() && mail.token && invite.digest === digest(mail.token))
-      : eligibleReminder(mail, state, leads, now));
+      : !mail.reminderAttemptedAt && (!mail.payload || mail.mailProvider === 'ses' || !mail.reminderHandoff) &&
+        eligibleReminder(mail, state, leads, now));
 }
 
 function sesPayload(mail: Mail, projectName: string) {
@@ -243,6 +243,7 @@ export async function invitationDelivery(messageId: string) {
   const mail = state.mail.find(item => item.id === messageId);
   if (!mail || mail.superseded) return 'superseded';
   if (mail.sent) return 'accepted';
+  if (invitationHandoffUnconfirmed(mail)) return 'unconfirmed';
   return mail.created < mailCutoff(new Date()) ? 'expired' : 'queued';
 }
 

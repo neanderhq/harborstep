@@ -46,7 +46,7 @@ function launch(state) {
   return state.projects[0];
 }
 
-async function session(t, state, actor, { phone = false, loseLaunch = false, loseInvite = false, loseUpload = false, loseAction, failSnapshot, onSnapshot, onUpload } = {}) {
+async function session(t, state, actor, { phone = false, loseLaunch = false, loseInvite = false, loseUpload = false, loseAction, failSnapshot, onSnapshot, onUpload, onAuthRedeem } = {}) {
   const context = await browser.newContext({
     viewport: phone ? { width: 375, height: 812 } : { width: 1440, height: 900 },
   });
@@ -64,6 +64,10 @@ async function session(t, state, actor, { phone = false, loseLaunch = false, los
         url.pathname = '/';
         url.searchParams.delete('switch');
         return await route.fulfill({ status: 303, headers: { location: url.href } });
+      }
+      if (url.pathname.endsWith('/auth/redeem') && onAuthRedeem) {
+        actor = await onAuthRedeem(request.postDataJSON(), url.search);
+        return await route.fulfill({ json: { destination: origin + '/' + url.search } });
       }
       if (!actor) return await route.fulfill({ status: 401, json: {} });
       if (url.pathname.startsWith('/api/workspace/evidence/')) {
@@ -354,7 +358,11 @@ test('invitation failure offers safe recovery and account switching keeps the in
   const expiredPage = await session(t, state, contact);
   await expiredPage.goto(origin + '/?invite=' + expired);
   const expiredAlert = expiredPage.getByRole('region', { name: 'Project invitation' }).getByRole('alert');
-  await expiredPage.getByRole('button', { name: 'Accept invitation' }).click();
+  const [expiredResponse] = await Promise.all([
+    expiredPage.waitForResponse(response => response.url() === origin + '/api/workspace' && response.request().method() === 'POST'),
+    expiredPage.getByRole('button', { name: 'Accept invitation' }).click(),
+  ]);
+  assert.equal(expiredResponse.status(), 410);
   await expect(expiredAlert).toContainText(/ask your project lead for a new link/i);
   await expect(expiredPage.getByRole('button', { name: 'Accept invitation' })).toHaveCount(0);
   await expect(expiredPage.getByRole('button', { name: 'Switch account' })).toHaveCount(0);
@@ -461,6 +469,98 @@ test('managed sign-in preserves a pending invitation through email-link redempti
     ['/api/workspace/auth/link', '?invite=fixture_invitation', { email: contact.email }],
     ['/api/workspace/auth/redeem', '?invite=fixture_invitation', { email: contact.email, code: 'fixture-code' }],
   ]);
+});
+
+test('a signed-out contact gets recovery guidance on an expired invitation and can accept its replacement', async t => {
+  const state = workspace();
+  const project = launch(state);
+  const invite = now => apply(state, lead, { action: 'invite', project: project.id, email: contact.email }, leads, now);
+  invite(new Date('2025-01-01'));
+  const expired = state.mail[0].token;
+  let replacement;
+  let exchanges = 0;
+  const page = await session(t, state, undefined, { phone: true, onAuthRedeem(data, query) {
+    assert.deepEqual(data, { email: contact.email, code: 'replacement-code' });
+    assert.equal(query, '?invite=' + replacement);
+    exchanges++;
+    return contact;
+  } });
+  await page.route('**/api/workspace/auth/login?*', route => {
+    const { search } = new URL(route.request().url());
+    const destination = new URLSearchParams(search);
+    destination.delete('switch');
+    destination.set('signin', 'start');
+    return route.fulfill({ status: 303, headers: { location: origin + '/?' + destination } });
+  });
+  await page.route('**/api/workspace/auth/link?*', route => {
+    assert.equal(new URL(route.request().url()).search, '?invite=' + expired);
+    assert.deepEqual(route.request().postDataJSON(), { email: contact.email });
+    return route.fulfill({ json: { accepted: true } });
+  });
+  await page.goto(origin + '/?invite=' + expired);
+  await page.getByRole('link', { name: 'Sign in to Harborstep' }).click();
+  await page.getByLabel('Email address').fill(contact.email);
+  await page.getByRole('button', { name: 'Continue', exact: true }).press('Enter');
+  const guidance = page.getByRole('status');
+  await expect(guidance).toContainText('ask your project lead for a new invitation');
+  for (const detail of [expired, project.name, contact.email]) await expect(guidance).not.toContainText(detail);
+  assert.equal(exchanges, 0);
+
+  invite(new Date());
+  replacement = state.mail[0].token;
+  assert.notEqual(replacement, expired);
+  const destination = '/?invite=' + replacement;
+  await page.goto(origin + destination + '&oobCode=replacement-code');
+  await page.getByLabel('Email address').fill(contact.email);
+  await page.getByRole('button', { name: 'Sign in', exact: true }).press('Enter');
+  await page.getByRole('button', { name: 'Accept invitation', exact: true }).click();
+  await expect(page).toHaveURL(origin + '/?project=' + project.id);
+  await expect(page.getByRole('heading', { name: project.name, exact: true })).toBeVisible();
+  assert.equal(exchanges, 1);
+});
+
+test('managed redemption can finish after the ordinary mutation deadline', async t => {
+  const state = workspace();
+  const project = launch(state);
+  const query = '?project=' + project.id + '&task=' + project.tasks[1].id;
+  let exchanges = 0;
+  const page = await session(t, state, undefined, { onAuthRedeem(data, destination) {
+    assert.deepEqual(data, { email: lead.email, code: 'publisher-code' });
+    assert.equal(destination, query);
+    exchanges++;
+    return lead;
+  } });
+  await page.clock.install();
+  // Use the controllable page clock for fetch timeouts in this journey.
+  await page.addInitScript(() => {
+    AbortSignal.timeout = milliseconds => {
+      const controller = new AbortController();
+      window.setTimeout(() => controller.abort(new DOMException('Request timed out', 'TimeoutError')), milliseconds);
+      return controller.signal;
+    };
+  });
+  const release = Promise.withResolvers();
+  await page.route('**/api/workspace/auth/redeem?*', async route => {
+    await release.promise;
+    await route.fallback().catch(() => {});
+  }, { times: 1 });
+  const address = origin + '/' + query;
+  try {
+    await page.goto(address + '&oobCode=publisher-code');
+    await page.getByLabel('Email address').fill(lead.email);
+    await Promise.all([
+      page.waitForRequest(origin + '/api/workspace/auth/redeem' + query, { timeout: 5_000 }),
+      page.getByRole('button', { name: 'Sign in', exact: true }).click(),
+    ]);
+    await page.clock.runFor(31_000);
+    await expect(page.getByRole('button', { name: 'Please wait…', exact: true })).toBeDisabled();
+    release.resolve();
+    await expect(page).toHaveURL(address);
+    await expect(page.getByRole('heading', { name: 'Lead review', exact: true })).toBeVisible();
+    assert.equal(exchanges, 1);
+  } finally {
+    release.resolve();
+  }
 });
 
 test('switching accounts from a phone reminder opens the original task', async t => {
@@ -703,6 +803,49 @@ test('retry recovers a stalled first snapshot and preserves the invitation desti
     await invite.getByRole('button', { name: 'Accept invitation', exact: true }).click();
     await expect(page).toHaveURL(origin + '/?project=' + project.id);
     await expect(page.getByRole('heading', { name: project.name, exact: true })).toBeVisible();
+  } finally {
+    release.resolve();
+  }
+});
+
+test('keyboard retry preserves the scrubbed sign-in code through a stalled session check', async t => {
+  const state = workspace();
+  const project = launch(state);
+  const query = '?project=' + project.id + '&task=' + project.tasks[1].id;
+  const address = origin + '/' + query;
+  let exchanges = 0;
+  const page = await session(t, state, undefined, { onAuthRedeem(data, destination) {
+    assert.deepEqual(data, { email: lead.email, code: 'original-code' });
+    assert.equal(destination, query);
+    exchanges++;
+    return lead;
+  } });
+  const release = Promise.withResolvers();
+  await page.route('**/api/workspace', async route => {
+    await release.promise;
+    await route.abort('failed').catch(() => {});
+  }, { times: 1 });
+  try {
+    await page.goto(address + '&oobCode=original-code');
+    const retry = page.getByRole('button', { name: 'Retry', exact: true });
+    await expect(retry).toBeVisible({ timeout: 8_000 });
+    await expect(page).toHaveURL(address + '&signin=link');
+    await page.evaluate(() => { window.__snapshotRetryDocument = true; });
+    await Promise.all([
+      page.waitForResponse(response => response.url() === origin + '/api/workspace' && response.status() === 401),
+      retry.press('Enter'),
+    ]);
+    await expect(page.getByText('Checking your session…', { exact: true })).toHaveCount(0);
+    const submit = page.getByRole('button', { name: 'Sign in', exact: true });
+    await expect(submit).toBeVisible();
+    await expect(page).toHaveURL(address + '&signin=link');
+    assert.equal(await page.evaluate(() => window.__snapshotRetryDocument), true);
+    await expect(page.getByLabel('Sign-in link (if you have one)')).toHaveCount(0);
+    await page.getByLabel('Email address').fill(lead.email);
+    await submit.press('Enter');
+    await expect(page).toHaveURL(address);
+    await expect(page.getByRole('heading', { name: 'Lead review', exact: true })).toBeVisible();
+    assert.equal(exchanges, 1);
   } finally {
     release.resolve();
   }

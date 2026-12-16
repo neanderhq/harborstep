@@ -149,8 +149,9 @@ export function snapshot(state: Workspace, actor: Actor, leads: Lead[], now = ne
       ])] : [],
       contactNames: actor.lead ? (project.contactNames ?? {}) : {},
       failedInvitations: actor.lead ? state.mail.filter(mail =>
-        mail.kind === 'invitation' && mail.project === project.id && !mail.sent &&
-        mail.created < mailCutoff(now) && !Object.hasOwn(project.contacts, mail.to),
+        mail.kind === 'invitation' && mail.project === project.id && !mail.sent && !mail.superseded &&
+        (mail.created < mailCutoff(now) || invitationHandoffUnconfirmed(mail)) &&
+        !Object.hasOwn(project.contacts, mail.to),
       ).map(mail => mail.to) : [],
       tasks: project.tasks.filter(task => actor.lead || (task.owner === 'customer' && task.assignee === actor.email))
         .map(task => ({
@@ -307,6 +308,10 @@ export function redeem(state: Workspace, actor: Actor, token: string, now = new 
   project.contacts[actor.email] = actor.subject;
   (project.contactNames ??= {})[actor.email] = actor.name || actor.email;
   return project.id;
+}
+
+export function invitationHandoffUnconfirmed(mail: Mail) {
+  return Boolean(mail.invitationAttemptedAt || (mail.payload && mail.mailProvider !== 'ses'));
 }
 
 function activeMailHandoff(mail: Mail, now: Date) {

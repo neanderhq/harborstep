@@ -15,6 +15,8 @@ const home: View = { section: 'projects', project: '', task: '', invite: '' };
 const refreshInterval = 5_000;
 const snapshotLifetime = 10_000;
 const mutationTimeout = 20_000;
+// First sign-in waits for tenant verification, publisher lookup and the lead write.
+const signInRedemptionTimeout = 90_000;
 const reconnecting = <p className="notice" role="status">Your work is temporarily unavailable. Reconnecting…</p>;
 
 function locationView(): View {
@@ -33,8 +35,8 @@ class RequestError extends Error {
 }
 
 async function request<T>(path = '', options?: RequestInit): Promise<T> {
-  const deadline = options?.method === 'POST' ? AbortSignal.timeout(mutationTimeout) : undefined;
-  const response = await fetch(api + path, { cache: 'no-store', signal: deadline, ...options });
+  const signal = options?.signal ?? (options?.method === 'POST' ? AbortSignal.timeout(mutationTimeout) : undefined);
+  const response = await fetch(api + path, { cache: 'no-store', ...options, signal });
   if (response.status === 401 && !options?.method) {
     await response.text();
     throw new Error('signed-out');
@@ -427,6 +429,7 @@ export default function Home() {
   const [mobile, setMobile] = useState(false);
   const [signInForm, setSignInForm] = useState(false);
   const [signInCode, setSignInCode] = useState<ReturnType<typeof readSignInLink>>();
+  const scrubbedSignInUrl = useRef<string>(null);
   const [signInStatus, setSignInStatus] = useState('');
   const [signInError, setSignInError] = useState('');
   const [signInPending, setSignInPending] = useState(false);
@@ -461,11 +464,15 @@ export default function Home() {
       const link = readSignInLink(window.location.href, window.location.origin);
       const entry = new URLSearchParams(window.location.search).get('signin');
       setSignInForm(Boolean(link || entry === 'start' || entry === 'link'));
-      setSignInCode(link);
       if (link) {
+        setSignInCode(link);
         const safe = new URLSearchParams(link.query);
         safe.set('signin', 'link');
         window.history.replaceState(null, '', '/?' + safe);
+        scrubbedSignInUrl.current = window.location.href;
+      } else if (window.location.href !== scrubbedSignInUrl.current) {
+        setSignInCode(undefined);
+        scrubbedSignInUrl.current = null;
       }
       setView(locationView());
       setFailedSignIn(entry === 'failed');
@@ -592,7 +599,7 @@ export default function Home() {
       navigate({ ...home, project: response.result, focusProject: payload.action === 'launch' });
     }
     setStatus(response.delivery === 'accepted' ? 'Invitation accepted by the mail service.' : response.delivery === 'queued' ?
-      'Invitation saved for scheduled delivery.' : response.delivery === 'expired' ?
+      'Invitation saved for scheduled delivery.' : ['expired', 'unconfirmed'].includes(response.delivery ?? '') ?
         'Delivery could not be confirmed. Use Resend invitation to send a new link.' : response.delivery === 'superseded' ?
         'This invitation was replaced. Ask the contact to use the latest invitation.' : 'Saved.');
     await refreshSavedSnapshot();
@@ -633,10 +640,12 @@ export default function Home() {
       const result = await request<{ destination?: string }>(link
         ? '/auth/redeem?' + link.query : '/auth/link?' + query.toString(), {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
+        ...(link && { signal: AbortSignal.timeout(signInRedemptionTimeout) }),
         body: JSON.stringify({ email: address, ...(link ? { code: link.code } : {}) }),
       });
       if (result.destination) window.location.assign(result.destination);
-      else setSignInStatus('If this address has access, you’ll receive a sign-in link. Open it or paste it below.');
+      else setSignInStatus('If this address has access, you’ll receive a sign-in link. Open it or paste it below.' +
+        (view.invite ? ' If your invitation expired or was replaced, ask your project lead for a new invitation.' : ''));
     } catch (failure) {
       setSignInError(message(failure));
     } finally {
