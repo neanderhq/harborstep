@@ -22,7 +22,14 @@ class Policy(unittest.TestCase):
         self.assertEqual(config['initialRepositoryVisibility'],'private')
         if os.environ.get('REPOSITORY_PRIVATE')=='false':
             self.assertNotEqual(config['lifecycle'],'starter','Reusable starter must remain private')
-            self.assertTrue(config['deliveryAccepted'] and config['publicReleaseApproved'])
+            self.assertTrue(config['publicReleaseApproved'])
+            if config['lifecycle'] == 'clone_lab':
+                self.assertEqual(config['acceptanceReference'], 'docs/source-release.md')
+                self.assertTrue((ROOT/config['acceptanceReference']).is_file())
+                self.assertTrue((ROOT/'LICENSE').read_text().startswith('MIT License'))
+                self.assertEqual(json.loads((ROOT/'package.json').read_text())['license'], 'MIT')
+            else:
+                self.assertTrue(config['deliveryAccepted'])
             self.assertTrue(config.get('acceptanceReference','').strip())
 
     def test_create_requires_private_even_before_later_setup(self):

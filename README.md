@@ -57,8 +57,7 @@ review conversations. Independent, code-owner and last-push approvals are not
 required. Neander's current Publish flow can push to `main`, so verify it works
 from a verified main revision without bypassing branch protection.
 
-This repository remains private. Public release is a maintainer action after
-acceptance; see [release procedure](docs/acceptance.md).
+See the [release procedure](docs/acceptance.md) for source publication.
 
 ## Layout
 
@@ -70,30 +69,8 @@ acceptance; see [release procedure](docs/acceptance.md).
 - `scripts/`, `tests/`: verification and repository setup tools.
 - `docs/`: technical setup, verification and source provenance.
 
-Third-party packages retain their licenses. No open-source license is supplied
-for this private repository; review licensing before public release. Source
-provenance is recorded in [starter-provenance.json](docs/starter-provenance.json).
+## License
 
-## Create a private project
-
-From this starter checkout, a maintainer with GitHub access and a configured Git
-identity runs:
-
-```sh
-python3 scripts/repository.py create \
-  --repo neanderhq/your-project \
-  --title 'Your Project'
-```
-
-The tool creates a private repository, initializes its name/provenance and applies
-required CI and branch settings with zero required approvals. CODEOWNERS contains
-no owner rules, so new clone PRs do not automatically request anyone's review.
-Setup rejects active CODEOWNERS rules. The tool does not invite collaborators.
-Verify green CI and the intended account's Neander repository access before handoff. See
-[technical kickoff](docs/kickoff.md). The reusable starter itself stays private.
-
-Clone Lab onboarding passes `--clone-lab` to enable the shared required Codex
-review and GitHub auto-merge after the initial commit and branch protections are
-in place. Run the command with an organization account that can set repository
-properties. If enrollment fails after creation, inspect the existing project
-and use `protect --repo OWNER/NAME --clone-lab` to finish setup.
+Harborstep is available under the [MIT License](LICENSE). Third-party packages
+retain their own licenses. See the [source release notes](docs/source-release.md)
+and [starter provenance](docs/starter-provenance.json).

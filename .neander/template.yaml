@@ -20,6 +20,11 @@ included:
   - Fictional reusable onboarding plan
   - Managed sign-in and private storage
 thumbnail: .neander/thumbnail.png
+screenshots:
+  - .neander/screenshots/workspace.png
+  - .neander/screenshots/project.png
+  - .neander/screenshots/task.png
+  - .neander/screenshots/plan.png
 commands:
   install: [pnpm, install, --frozen-lockfile]
   check: [pnpm, run, check]
