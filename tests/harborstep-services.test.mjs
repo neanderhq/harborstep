@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { registerHooks } from 'node:module';
 import { test } from 'node:test';
 import { Pool } from 'pg';
 import { SendEmailCommand, SESv2Client } from '@aws-sdk/client-sesv2';
@@ -6,9 +7,9 @@ import { CreateScheduleCommand, SchedulerClient } from '@aws-sdk/client-schedule
 import { change, deliver, invitationDelivery, saveEvidence } from '../lib/services.ts';
 import { destination, redeemSignInLink, sendSignInLink, session, sessionValue } from '../lib/identity.ts';
 import { readSignInLink } from '../lib/sign-in-link.ts';
-import { ensureReminderSchedule, runReminders } from '../lib/reminders.ts';
+import { ensureReminderSchedule, runReminders, schedulerAuthorization } from '../lib/reminders.ts';
 import { handler } from '../lambda/reminders.mjs';
-import { apply, projectFor, queueReminders, reconcileReminder, snapshot, taskFor } from '../lib/workflow.ts';
+import { apply, digest, projectFor, queueReminders, reconcileReminder, snapshot, taskFor } from '../lib/workflow.ts';
 
 const appOrigin = 'https://harborstep.example.test';
 const identityOrigin = 'https://identitytoolkit.googleapis.com';
@@ -21,6 +22,42 @@ const project = {
   tasks: [{ id: 'task', title: longName, milestone: 'Pilot', owner: 'customer', due: '2026-01-01',
     assignee: former, dependencies: [], comments: [], files: [] }],
 };
+
+async function workspaceRoute() {
+  // Use the real Next request and response classes and collect the framework's after callbacks.
+  const next = import.meta.resolve('next/server.js');
+  const fixture = 'data:text/javascript,' + encodeURIComponent(`
+    import next from ${JSON.stringify(next)};
+    export const { NextRequest, NextResponse } = next;
+    export const afterTasks = [];
+    export const after = task => afterTasks.push(task);
+  `);
+  const route = new URL('../app/api/workspace/[[...path]]/route.ts', import.meta.url).href;
+  const hooks = registerHooks({
+    resolve(specifier, context, resolve) {
+      if (context.parentURL === route) {
+        if (specifier === 'next/server') return { url: fixture, shortCircuit: true };
+        if (specifier.startsWith('.')) return resolve(specifier + '.ts', context);
+      }
+      return resolve(specifier, context);
+    },
+  });
+  try {
+    const { GET, POST } = await import(route);
+    const { NextRequest, afterTasks } = await import(fixture);
+    const call = (path, { query = '', actor, headers, data } = {}) => {
+      const request = new NextRequest(appOrigin + '/api/workspace/' + path + query, {
+        method: data ? 'POST' : 'GET',
+        headers: { Origin: appOrigin, ...(actor && { Cookie: '__Host-harborstep=' + sessionValue(actor) }), ...headers },
+        body: data && JSON.stringify(data),
+      });
+      return (data ? POST : GET)(request, { params: Promise.resolve({ path: path ? path.split('/') : [] }) });
+    };
+    return { call, afterTasks };
+  } finally {
+    hooks.deregister();
+  }
+}
 
 function environment(t) {
   const values = {
@@ -43,7 +80,7 @@ function environment(t) {
   });
 }
 
-function mailFixture(t, workspace, { beforeSave, afterSave, send, storage } = {}) {
+function mailFixture(t, workspace, { beforeSave, afterSave, send, storage, roster = [lead] } = {}) {
   environment(t);
   let revision = 0;
   let state = structuredClone(workspace);
@@ -73,7 +110,7 @@ function mailFixture(t, workspace, { beforeSave, afterSave, send, storage } = {}
   });
   t.mock.method(Pool.prototype, 'query', async (query, params) => {
     if (query.startsWith('SELECT')) {
-      return { rows: [{ revision: String(revision), data: JSON.stringify(state), leads: JSON.stringify([lead]) }] };
+      return { rows: [{ revision: String(revision), data: JSON.stringify(state), leads: JSON.stringify(roster) }] };
     }
     const next = JSON.parse(params[0]);
     const failure = await beforeSave?.(next);
@@ -284,6 +321,8 @@ test('reassignment waits for a claimed reminder to finish its provider handoff',
       atProvider.promise, delivery.then(() => assert.fail('Reminder did not reach the provider')),
     ]);
     await assert.rejects(reassign(), { status: 409, message: /reminder is being sent/ });
+    const mailId = fixture.workspace().mail[0].id;
+    await assert.rejects(change(workspace => reconcileReminder(workspace, mailId, 'not-accepted', 'provider-case')), { status: 409 });
     assert.equal(fixture.workspace().projects[0].tasks[0].assignee, former);
     assert.equal(fixture.accepted.size, 0);
     assert.equal((await deliver()).sent, 0);
@@ -340,7 +379,6 @@ test('an unresolved reminder past the provider retry window retains the fence wi
   });
   assert.equal((await deliver()).failed, 1);
   const mailId = fixture.workspace().mail[0].id;
-  await assert.rejects(change(workspace => reconcileReminder(workspace, mailId, 'not-accepted', 'provider-case')), { status: 409 });
   t.mock.timers.tick(8 * 24 * 3_600_000);
   await change((workspace, leads) => queueReminders(workspace, leads, new Date()));
   assert.deepEqual(await deliver(), { sent: 0, failed: 0, remaining: 0, unconfirmed: 1 });
@@ -404,6 +442,76 @@ test('confirmed nonacceptance after the retry cutoff frees reassignment without 
   assert.equal(fixture.workspace().mail.find(row => row.id === mailId).reminderResolution.outcome, 'not-accepted');
   assert.equal(fixture.requests.filter(request => request.key === mailId).length, 1);
   assert.deepEqual([...fixture.accepted.values()].map(body => JSON.parse(body).to[0]), [current]);
+});
+
+test('verified nonacceptance before the retry cutoff restores reassignment without replay', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-10-01T12:00:00Z') });
+  const state = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
+  queueReminders(state, [lead], new Date());
+  const [{ id: mailId, created }] = state.mail;
+  const fixture = mailFixture(t, state, {
+    send(payload) {
+      if (payload.to[0] === former) throw new DOMException('Local request timed out', 'TimeoutError');
+    },
+  });
+  const { call } = await workspaceRoute();
+  const tick = invocation => call('jobs/reminders', { data: {}, headers: {
+    Authorization: 'Bearer ' + schedulerAuthorization(), 'X-Harborstep-Invocation': invocation,
+  } });
+  const changeOwner = () => call('', { actor: lead, data: {
+    ...fixture.workspace().projects[0].tasks[0], version: 0, action: 'edit-task',
+    project: 'project', task: 'task', assignee: current,
+  } });
+  assert.equal((await tick('10000000-0000-0000-0000-000000000001')).status, 503);
+  const unresolved = await tick('10000000-0000-0000-0000-000000000002');
+  assert.equal(unresolved.status, 409);
+  assert.deepEqual(await unresolved.json(), {
+    sent: 0, failed: 0, remaining: 0, unconfirmed: 1, requiresReconciliation: true,
+  });
+  const status = await (await call('jobs/status', { actor: lead })).json();
+  assert.deepEqual(status.unconfirmedReminders, [{
+    id: mailId, project: 'project', task: 'task', recipient: former, provider: 'ses',
+    providerReference: mailId, firstAttemptAt: created, reconcilable: true,
+  }]);
+  assert.equal((await call('jobs/status', { actor: { email: former, subject: 'former' } })).status, 404);
+  const blocked = await changeOwner();
+  assert.equal(blocked.status, 409);
+  assert.match((await blocked.json()).error, /operator to reconcile/);
+  await change(workspace => reconcileReminder(workspace, mailId, 'not-accepted', 'provider-case'));
+  assert.equal((await changeOwner()).status, 200);
+  assert.equal((await tick('10000000-0000-0000-0000-000000000003')).status, 200);
+  assert.equal((await tick('10000000-0000-0000-0000-000000000004')).status, 200);
+  assert.deepEqual(fixture.requests.map(({ body }) => JSON.parse(body).to), [[former], [current]]);
+  assert.deepEqual([...fixture.accepted.values()].map(body => JSON.parse(body).to), [[current]]);
+  assert.deepEqual((await (await call('jobs/status', { actor: lead })).json()).unconfirmedReminders, []);
+});
+
+test('managed upgrade retries a rejected legacy reminder and fences an ambiguous legacy reminder', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-10-01T12:00:00Z') });
+  const state = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
+  state.projects[0].tasks.push({ ...structuredClone(project.tasks[0]), id: 'ambiguous', assignee: current });
+  queueReminders(state, [lead], new Date());
+  const [safe, ambiguous] = state.mail;
+  for (const row of state.mail) {
+    row.payload = JSON.stringify({ to: [row.to], subject: 'Legacy reminder', text: 'Legacy text', html: 'Legacy HTML' });
+    row.privateReminder = true;
+  }
+  ambiguous.reminderAttemptedAt = ambiguous.created;
+  const fixture = mailFixture(t, state);
+  await change((workspace, leads) => queueReminders(workspace, leads, new Date()));
+  assert.deepEqual(await deliver(), { sent: 1, failed: 0, remaining: 0, unconfirmed: 1 });
+  t.mock.timers.tick(24 * 3_600_000);
+  await change((workspace, leads) => {
+    workspace.projects[0].tasks[0].completedAt = new Date().toISOString();
+    queueReminders(workspace, leads, new Date());
+  });
+  assert.deepEqual(await deliver(), { sent: 0, failed: 0, remaining: 0, unconfirmed: 1 });
+  assert.equal(fixture.requests.length, 1);
+  assert.equal(fixture.requests[0].key, safe.id);
+  const sent = JSON.parse(fixture.requests[0].body);
+  assert.deepEqual(sent.to, [former]);
+  assert.match(sent.text, /project=project&task=task/);
+  assert.deepEqual(fixture.workspace().mail.find(row => row.id === ambiguous.id), ambiguous);
 });
 
 test('a confirmed initial provider rejection lets the lead reassign and notify only the new owner', async t => {
@@ -757,6 +865,146 @@ test('auth links preserve only safe same-origin destinations', () => {
   assert.equal(readSignInLink(link, 'https://elsewhere.example'), undefined);
 });
 
+test('fresh contacts can sign in before an invitation expires or is superseded', async t => {
+  const cedar = { ...structuredClone(project), id: 'cedar', contacts: {} };
+  const vale = { ...structuredClone(project), id: 'vale', contacts: {} };
+  const state = { plans: [], projects: [cedar, vale], invites: [], mail: [] };
+  const signInMail = [];
+  const fixture = mailFixture(t, state, {
+    storage(address, options) {
+      const url = new URL(address);
+      assert.equal(url.origin + url.pathname, identityOrigin + '/v1/accounts:sendOobCode');
+      const { email, continueUrl, requestType } = JSON.parse(options.body);
+      assert.equal(requestType, 'EMAIL_SIGNIN');
+      signInMail.push({ email, continueUrl });
+      return new Response(null, { status: 200 });
+    },
+  });
+  const invite = async (project, email) => {
+    const message = await change((workspace, leads) => apply(workspace, lead, { action: 'invite', project, email }, leads));
+    return fixture.workspace().mail.find(row => row.id === message).token;
+  };
+  const request = (email, invite) => sendSignInLink({ email }, destination(new URLSearchParams({ invite })));
+  const cedarActor = { email: former, subject: 'cedar-contact' };
+  const valeActor = { email: current, subject: 'vale-contact' };
+  const cedarFirst = await invite(cedar.id, former);
+  const valeFirst = await invite(vale.id, current);
+  await request(current, valeFirst);
+  await change(workspace => {
+    workspace.invites.find(row => row.digest === digest(valeFirst)).expires = new Date(0).toISOString();
+  });
+  const redeem = (actor, token) => change((workspace, leads) => apply(workspace, actor, { action: 'redeem', token }, leads));
+  await assert.rejects(redeem(valeActor, valeFirst), { status: 410, message: /ask your project lead/i });
+  assert.equal(await redeem(valeActor, await invite(vale.id, current)), vale.id);
+  await request(former, cedarFirst);
+  const cedarReplacement = await invite(cedar.id, former);
+  await request(former, cedarFirst);
+  assert.deepEqual(signInMail, [
+    { email: current, continueUrl: appOrigin + '/?invite=' + valeFirst + '&signin=link' },
+    { email: former, continueUrl: appOrigin + '/?invite=' + cedarFirst + '&signin=link' },
+  ]);
+  await assert.rejects(redeem(cedarActor, cedarFirst), { status: 410, message: /ask your project lead/i });
+  await assert.rejects(redeem(valeActor, cedarReplacement), { status: 403, message: /switch accounts/i });
+  assert.equal(await redeem(cedarActor, cedarReplacement), cedar.id);
+});
+
+test('ordinary managed ticks after both transfers deliver each task only to its new owner', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-10-01T12:00:00Z') });
+  const cedar = { ...structuredClone(project), id: 'cedar' };
+  const vale = { ...structuredClone(project), id: 'vale' };
+  cedar.tasks[0].id = 'cedar-task';
+  vale.tasks[0].id = 'vale-task';
+  vale.tasks[0].assignee = current;
+  const state = { plans: [], projects: [cedar, vale], invites: [], mail: [] };
+  queueReminders(state, [lead], new Date());
+  const fixture = mailFixture(t, state);
+  await change((workspace, leads) => {
+    for (const [project, assignee] of [[cedar.id, current], [vale.id, former]]) {
+      const [task] = workspace.projects.find(item => item.id === project).tasks;
+      apply(workspace, lead, { ...task, action: 'edit-task', project, task: task.id, version: 0, assignee }, leads);
+    }
+  });
+  assert.deepEqual(await runReminders('first'), { sent: 2, failed: 0, remaining: 0 });
+  assert.deepEqual(await runReminders('repeat'), { sent: 0, failed: 0, remaining: 0 });
+  assert.equal(fixture.requests.length, 2);
+  const delivered = [...fixture.accepted.values()].map(body => {
+    const { to, text } = JSON.parse(body);
+    const link = new URL(text.match(/https:\/\/[^\s]+/)[0]);
+    assert.equal(link.origin, appOrigin);
+    return [link.searchParams.get('project'), link.searchParams.get('task'), to];
+  });
+  assert.deepEqual(delivered, [[cedar.id, 'cedar-task', [current]], [vale.id, 'vale-task', [former]]]);
+});
+
+test('lead redemption establishes the original session before Scheduler and a later workspace read retries registration', async t => {
+  const subject = 'identity-platform:' + digest(JSON.stringify(['fixture', 'fixture-tenant', 'lead-uid']));
+  const roster = [{ ...lead, subject }];
+  const state = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
+  let exchanges = 0;
+  const fixture = mailFixture(t, state, {
+    roster,
+    storage(address, options) {
+      const url = new URL(address);
+      assert.equal(url.origin, identityOrigin);
+      const body = JSON.parse(options.body);
+      if (url.pathname.endsWith(':signInWithEmailLink')) {
+        assert.equal(++exchanges, 1);
+        assert.equal(body.oobCode, 'one-time-code');
+        const claims = { aud: 'fixture', iss: 'https://securetoken.google.com/fixture', sub: 'lead-uid',
+          firebase: { tenant: 'fixture-tenant' } };
+        return Response.json({ idToken: 'header.' + Buffer.from(JSON.stringify(claims)).toString('base64url') + '.fixture',
+          localId: 'lead-uid' });
+      }
+      assert.ok(url.pathname.endsWith(':lookup'));
+      assert.ok(body.idToken);
+      return Response.json({ users: [{ localId: 'lead-uid', email: lead.email, emailVerified: true }] });
+    },
+  });
+  let schedules = 0;
+  const schedulerStarted = Promise.withResolvers();
+  const schedulerRelease = Promise.withResolvers();
+  t.mock.method(SchedulerClient.prototype, 'send', async command => {
+    assert.ok(command instanceof CreateScheduleCommand);
+    if (++schedules === 1) {
+      schedulerStarted.resolve();
+      await schedulerRelease.promise;
+      throw new DOMException('Scheduler fixture timed out', 'TimeoutError');
+    }
+    return { ScheduleArn: 'arn:aws:scheduler:us-east-1:123456789012:schedule/fixture/' + command.input.Name };
+  });
+  const { call, afterTasks } = await workspaceRoute();
+  const destination = '?project=project&task=task';
+  const redemption = call('auth/redeem', { query: destination, data: { email: lead.email, code: 'one-time-code' } });
+  const response = await Promise.race([
+    redemption, schedulerStarted.promise.then(() => assert.fail('Scheduler started before the session response')),
+  ]);
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { signedIn: true, destination: appOrigin + '/' + destination });
+  const cookie = response.cookies.get('__Host-harborstep').value;
+  const headers = { Cookie: '__Host-harborstep=' + cookie };
+  assert.equal(session(cookie).subject, subject);
+  const opened = await call('', { headers });
+  assert.equal(opened.status, 200);
+  assert.equal((await opened.json()).actor.lead, true);
+  assert.equal(schedules, 0);
+  const registration = afterTasks.shift()();
+  try {
+    await Promise.race([schedulerStarted.promise, registration.then(() => assert.fail('Scheduler did not start'))]);
+    const task = await call('projects/project', { headers });
+    assert.equal(task.status, 200);
+    assert.equal((await task.json()).tasks[0].id, 'task');
+  } finally {
+    schedulerRelease.resolve();
+    await registration;
+  }
+  assert.equal(fixture.workspace().reminderSchedule, undefined);
+  assert.equal((await call('', { headers })).status, 200);
+  await afterTasks.shift()();
+  assert.ok(fixture.workspace().reminderSchedule?.arn);
+  assert.equal(schedules, 2);
+  assert.equal(exchanges, 1);
+});
+
 test('managed schedule retries confirmed rejections and skips completed or reassigned work', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-10-01T12:00:00Z') });
   const state = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
@@ -775,7 +1023,7 @@ test('managed schedule retries confirmed rejections and skips completed or reass
     storage(url, options) {
       assert.equal(url, appOrigin + '/api/workspace/jobs/reminders');
       assert.equal(options.headers.Authorization, 'Bearer ' + event.authorization);
-      return runReminders(options.headers['X-Harborstep-Invocation']).then(result => Response.json(result, { status: result.failed || result.remaining ? 503 : 200 }));
+      return runReminders(options.headers['X-Harborstep-Invocation']).then(result => Response.json(result, { status: result.failed || result.remaining ? 503 : result.requiresReconciliation ? 409 : 200 }));
     },
   });
   t.mock.method(SchedulerClient.prototype, 'send', async command => {

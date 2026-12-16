@@ -1,5 +1,5 @@
-import { NextRequest, NextResponse } from 'next/server';
-import { apply, AppError, evidenceFor, field, projectFor, snapshot } from '../../../../lib/workflow';
+import { after, NextRequest, NextResponse } from 'next/server';
+import { apply, AppError, evidenceFor, field, projectFor, snapshot, unconfirmedReminders } from '../../../../lib/workflow';
 import type { Actor, Lead } from '../../../../lib/workflow';
 import { cookieOptions, destination, equal, redeemSignInLink, sendSignInLink, session, sessionCookie, sessionSeconds, sessionValue } from '../../../../lib/identity';
 import { change, invitationDelivery, objectKey, origin, read, readObject, saveEvidence } from '../../../../lib/services';
@@ -28,12 +28,12 @@ function withRole(value: ReturnType<typeof identity>, leads: Lead[]): Actor {
   return { ...value, name: lead?.name ?? value.name, lead: Boolean(lead) };
 }
 
-async function registerSchedule() {
-  try {
-    await ensureReminderSchedule();
-  } catch {
-    console.warn('Harborstep could not register its managed reminder schedule.');
-  }
+let scheduleRegistration: Promise<void> | undefined;
+
+function registerSchedule() {
+  return scheduleRegistration ??= ensureReminderSchedule()
+    .catch(() => { console.warn('Harborstep could not register its managed reminder schedule.'); })
+    .finally(() => { scheduleRegistration = undefined; });
 }
 
 function sameOrigin(request: NextRequest) {
@@ -73,12 +73,17 @@ export async function GET(request: NextRequest, { params }: Context) {
     const user = identity(request);
     const { state, leads } = await read();
     const actor = withRole(user, leads);
-    if (!path.length) return json(snapshot(state, actor, leads));
+    if (!path.length) {
+      // A signed-in lead can recover a failed registration on a later workspace load.
+      if (actor.lead && !state.reminderSchedule) after(registerSchedule);
+      return json(snapshot(state, actor, leads));
+    }
     if (path.join('/') === 'jobs/status' && actor.lead) {
       return json({
         schedule: state.reminderSchedule?.arn,
         lastRun: state.reminderSchedule?.lastRun,
         invocation: state.reminderSchedule?.invocation,
+        unconfirmedReminders: unconfirmedReminders(state),
         messages: state.mail.filter(mail => mail.providerMessageId).map(mail => ({
           kind: mail.kind, project: mail.project, task: mail.task, sent: mail.sent, providerId: mail.providerMessageId,
         })),
@@ -113,7 +118,8 @@ export async function POST(request: NextRequest, { params }: Context) {
       const invocation = request.headers.get('x-harborstep-invocation');
       if (!invocation || !/^[a-f0-9-]{36}$/.test(invocation)) throw new AppError(400, 'Invalid reminder invocation.');
       const delivery = await runReminders(invocation);
-      return json(delivery, delivery.failed || delivery.remaining ? 503 : 200);
+      const status = delivery.failed || delivery.remaining ? 503 : delivery.requiresReconciliation ? 409 : 200;
+      return json(delivery, status);
     }
     sameOrigin(request);
     if (path.join('/') === 'auth/link') {
@@ -122,8 +128,6 @@ export async function POST(request: NextRequest, { params }: Context) {
     }
     if (path.join('/') === 'auth/redeem') {
       const user = await redeemSignInLink(await readAction(request));
-      const { leads } = await read();
-      if (withRole(user, leads).lead) await registerSchedule();
       const response = json({ signedIn: true, destination: destination(request.nextUrl.searchParams).href });
       response.cookies.set(sessionCookie, sessionValue(user), { ...cookieOptions, maxAge: sessionSeconds });
       return response;

@@ -1,7 +1,7 @@
 import { CreateScheduleCommand, SchedulerClient, UpdateScheduleCommand } from '@aws-sdk/client-scheduler';
 import { sign } from './identity.ts';
 import { change, deliver, origin, read, setting } from './services.ts';
-import { AppError, digest, queueReminders } from './workflow.ts';
+import { AppError, digest, queueReminders, unconfirmedReminders } from './workflow.ts';
 
 export const schedulerAuthorization = () => sign('reminder-schedule', origin());
 
@@ -46,11 +46,12 @@ export async function ensureReminderSchedule() {
 export async function runReminders(invocation: string) {
   await change((state, leads) => queueReminders(state, leads, new Date()));
   const result = await deliver(2);
-  await change(state => {
+  const requiresReconciliation = await change(state => {
     if (state.reminderSchedule) {
       state.reminderSchedule.lastRun = new Date().toISOString();
       state.reminderSchedule.invocation = invocation;
     }
+    return unconfirmedReminders(state).some(row => row.reconcilable);
   });
-  return result;
+  return { ...result, ...(requiresReconciliation ? { requiresReconciliation } : {}) };
 }

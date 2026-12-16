@@ -112,7 +112,7 @@ function eligibleReminder(mail: Mail, state: Workspace, leads: Lead[], now: Date
 function deliverableMail(mail: Mail, state: Workspace, leads: Lead[], now: Date) {
   return pendingMail(mail, mailCutoff(now)) && !mail.superseded &&
     !mail.reminderAttemptedAt && !mail.invitationAttemptedAt &&
-    (!mail.payload || mail.mailProvider === 'ses') &&
+    (!mail.payload || mail.mailProvider === 'ses' || (mail.kind === 'reminder' && !mail.reminderHandoff)) &&
     (mail.kind === 'invitation'
       ? state.invites.some(invite => invite.project === mail.project && invite.email === mail.to &&
           !invite.redeemed && invite.expires > now.toISOString() && mail.token && invite.digest === digest(mail.token))
@@ -154,7 +154,8 @@ export async function deliver(batchSize = 20, messageId?: string) {
         if (!mail || !deliverableMail(mail, workspace, currentLeads, time)) return;
         const project = workspace.projects.find(item => item.id === mail.project);
         if (!project) return;
-        mail.payload ??= sesPayload(mail, project.name);
+        // A legacy reminder without an attempt or claim can safely use a fresh SES envelope.
+        if (!mail.payload || mail.mailProvider !== 'ses') mail.payload = sesPayload(mail, project.name);
         mail.mailProvider = 'ses';
         if (mail.kind === 'reminder') mail.privateReminder = true;
         return mail.payload;

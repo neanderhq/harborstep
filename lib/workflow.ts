@@ -58,8 +58,7 @@ const addDays = (now: Date, days: number) => new Date(now.getTime() + day * days
 // Bound retries of confirmed rejections and retention of active invitation payloads.
 export const mailCutoff = (now: Date) => new Date(now.getTime() - 23 * 3_600_000).toISOString();
 export const pendingMail = (mail: Mail, cutoff: string) =>
-  !mail.sent && !mail.reminderResolution && (mail.reminderAttemptedAt ?? mail.created) >= cutoff &&
-  (mail.kind !== 'reminder' || !mail.payload || mail.privateReminder === true);
+  !mail.sent && !mail.reminderResolution && (mail.reminderAttemptedAt ?? mail.created) >= cutoff;
 const missing = () => new AppError(404, 'This item is unavailable.');
 export const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 
@@ -310,13 +309,29 @@ export function redeem(state: Workspace, actor: Actor, token: string, now = new 
   return project.id;
 }
 
+function activeMailHandoff(mail: Mail, now: Date) {
+  return Boolean(mail.reminderHandoff && mail.reminderHandoff.expires > now.toISOString());
+}
+
+export function unconfirmedReminders(state: Workspace, now = new Date()) {
+  return state.mail.flatMap(row => row.kind === 'reminder' && !row.sent && row.reminderAttemptedAt ? [{
+    id: row.id, project: row.project, task: row.task, recipient: row.to,
+    provider: row.mailProvider ?? 'historical',
+    providerReference: row.mailProvider === 'ses' ? row.id : 'harborstep-' + row.id,
+    firstAttemptAt: row.reminderAttemptedAt,
+    reconcilable: !activeMailHandoff(row, now),
+  }] : []);
+}
+
 function checkReminderHandoff(state: Workspace, project: string, task: string, now: Date) {
-  const unresolved = state.mail.filter(item => item.kind === 'reminder' && !item.sent && item.project === project &&
-    item.task === task && (item.reminderAttemptedAt || (item.reminderHandoff && item.reminderHandoff.expires > now.toISOString())));
-  if (unresolved.some(item => item.reminderAttemptedAt && item.reminderAttemptedAt < mailCutoff(now))) {
+  const unresolved = state.mail.filter(item =>
+    item.kind === 'reminder' && !item.sent && item.project === project && item.task === task);
+  if (unresolved.some(item => activeMailHandoff(item, now))) {
+    throw new AppError(409, 'A reminder is being sent. Retry the reassignment after the handoff finishes.');
+  }
+  if (unresolved.some(item => item.reminderAttemptedAt)) {
     throw new AppError(409, 'Reminder delivery is unconfirmed. Ask a Harborstep operator to reconcile it before reassigning.');
   }
-  if (unresolved.length) throw new AppError(409, 'A reminder is being sent or its delivery is unconfirmed. Retry the reassignment later.');
 }
 
 export function reconcileReminder(
@@ -331,8 +346,7 @@ export function reconcileReminder(
   if (!row) throw missing();
   if (row.reminderResolution?.outcome === outcome && row.reminderResolution.evidence === evidence && row.sent === acceptedAt) return;
   const attempted = row.reminderAttemptedAt;
-  if (row.sent || row.reminderResolution || !attempted || attempted >= mailCutoff(now) ||
-    (row.reminderHandoff && row.reminderHandoff.expires > now.toISOString())) {
+  if (row.sent || row.reminderResolution || !attempted || activeMailHandoff(row, now)) {
     throw new AppError(409, 'This reminder is unavailable for reconciliation.');
   }
   if (outcome === 'accepted') {

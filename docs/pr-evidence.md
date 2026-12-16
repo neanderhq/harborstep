@@ -28,7 +28,7 @@ Local readiness is **incomplete**. Managed preview and staging Publish readiness
 
 ## Probe handoff
 
-In each environment, start from the template initializer with a verified first-publisher lead, separate controlled Cedar and Vale inboxes, and the operator-verified deployment SHA. The initializer creates one fictional reusable plan and zero projects. For the controlled retry branch, isolate the managed schedule in the disposable deployment and use an authorized provider test control that can reject one submission before acceptance. The protocol fixture covers that branch when the control is unavailable. Collect inbox evidence on one UTC date. With the pinned Node and Chromium installed, set these probe inputs and run `pnpm probe:staging`.
+In each environment, start from the template initializer with a verified first-publisher lead, separate controlled Cedar and Vale inboxes, and the operator-verified deployment SHA. The initializer creates one fictional reusable plan and zero projects. Pause automatic ticks in the disposable deployment before the tasks are assigned and resume them after both transfers. For the optional controlled retry branch, use an authorized provider test control that can reject one submission before acceptance. The protocol fixture covers that branch when the control is unavailable. Collect inbox evidence on one UTC date. With the pinned Node and Chromium installed, set these probe inputs and run `pnpm probe:staging`.
 
 | Input | Value |
 | --- | --- |
@@ -78,13 +78,16 @@ each width keyed by `375` and `640`, with `id`, email client `name`, numeric
 `width`, and booleans `imagesDisabled`, `wraps`, `focus` and `touchTarget`.
 The probe records matching reviews as operator evidence.
 
-The controlled retry branch requires evidence for the first managed tick, retry and repeated tick. It checks that the
-already-open Overdue view shows both new owners, counts both tasks against both
-inboxes for each tick, and opens both actual reminder links.
-The Cedar probe waits for delivery of the first invitation, issues update 1 and
-checks rejection of the superseded link. It then opens the delivered replacement
-as the Vale contact in a separate browser and checks 403 and account switching.
-The intended contact redeems the replacement from the original Cedar session.
+The probe requires evidence for the managed delivery and a repeated tick.
+The controlled retry branch also checks the initial rejection and progress for
+the unaffected reminder. Both branches check that the already-open Overdue view
+shows both new owners, count both tasks against both inboxes for each tick, and
+open both actual reminder links.
+The Cedar probe signs in from the first invitation while it is current, issues
+update 1 and checks rejection of the superseded link. It then opens the
+delivered replacement in a separate browser with the established Vale session
+and checks 403 and account switching. The intended contact redeems the
+replacement from the original Cedar session.
 
 For the separate Vale expiry check, retain the first delivered invitation and
 verify that its stored deadline has passed before issuing any replacement. In a

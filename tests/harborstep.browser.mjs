@@ -158,36 +158,51 @@ test('stationary lead view updates evidence and dependency readiness from the co
   const project = launch(state);
   apply(state, lead, { action: 'invite', project: project.id, email: contact.email }, leads);
   apply(state, contact, { action: 'redeem', token: state.mail[0].token }, leads);
-  const [prerequisite] = project.tasks;
+  const [prerequisite, dependent] = project.tasks;
+  const projectAddress = origin + '/?project=' + project.id;
   const customer = await session(t, state, contact);
-  await customer.goto(origin + '/?project=' + project.id + '&task=' + prerequisite.id);
+  await customer.goto(projectAddress);
+  await customer.getByRole('button', { name: /Customer approval/ }).click();
+  const customerComplete = customer.getByRole('region', { name: prerequisite.title, exact: true })
+    .getByRole('button', { name: 'Mark complete', exact: true });
+  await expect(customerComplete).toBeEnabled();
   const page = await session(t, state, lead);
-  const address = origin + '/?project=' + project.id + '&task=' + prerequisite.id;
-  await page.goto(address);
+  const prerequisiteAddress = projectAddress + '&task=' + prerequisite.id;
+  await page.goto(prerequisiteAddress);
   await page.bringToFront();
   await expect(page.getByRole('button', { name: /Lead review.*Blocked/ })).toBeVisible();
   await expect(page.getByText('0 of 2 tasks complete')).toBeVisible();
   await expect(page.getByRole('link', { name: 'approval.txt' })).toHaveCount(0);
-  await page.evaluate(() => {
-    window.__leadDocument = { focusChanges: 0, startedFocused: document.hasFocus() };
+  const watchLeadDocument = () => page.evaluate(() => {
+    window.__leadDocument = { focusChanges: 0, startedFocused: document.hasFocus() && !document.hidden };
     for (const event of ['focus', 'blur', 'popstate']) {
       window.addEventListener(event, () => { window.__leadDocument.focusChanges++; });
     }
   });
+  const verifyLeadDocument = async address => {
+    await expect(page).toHaveURL(address);
+    assert.deepEqual(await page.evaluate(() => window.__leadDocument), { focusChanges: 0, startedFocused: true });
+  };
+  await watchLeadDocument();
   await customer.evaluate(async ({ project, task }) => {
     const upload = await fetch('/api/workspace/evidence/' + project + '/' + task, { method: 'POST', body: 'yes' });
     if (!upload.ok) throw new Error('Upload failed');
-    const complete = await fetch('/api/workspace', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'complete', project, task }),
-    });
-    if (!complete.ok) throw new Error('Completion failed');
   }, { project: project.id, task: prerequisite.id });
   await expect(page.getByRole('link', { name: 'approval.txt' })).toBeVisible({ timeout: 8_000 });
+  await verifyLeadDocument(prerequisiteAddress);
+  const address = projectAddress + '&task=' + dependent.id;
+  await page.goto(address);
+  await page.bringToFront();
+  const leadComplete = page.getByRole('region', { name: dependent.title, exact: true })
+    .getByRole('button', { name: 'Mark complete', exact: true });
+  await expect(leadComplete).toBeDisabled();
+  await watchLeadDocument();
+  await customerComplete.evaluate(button => button.click());
+  await expect(customer.getByText('Saved.', { exact: true })).toBeVisible();
+  await expect(leadComplete).toBeEnabled({ timeout: 8_000 });
   await expect(page.getByRole('button', { name: /Lead review.*Open/ })).toBeVisible();
   await expect(page.getByText('1 of 2 tasks complete')).toBeVisible();
-  await expect(page).toHaveURL(address);
-  assert.deepEqual(await page.evaluate(() => window.__leadDocument), { focusChanges: 0, startedFocused: true });
+  await verifyLeadDocument(address);
 });
 
 test('the former contact loses the open task and its shared content after reassignment', async t => {
