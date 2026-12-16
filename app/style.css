@@ -151,6 +151,7 @@ progress::-moz-progress-bar { background: var(--blue-start); border-radius: 999p
 .welcome { min-height: 100dvh; display: grid; grid-template-rows: 56px 1fr; background: var(--sidebar); }
 .welcome > .brand { border-bottom: 1px solid var(--border); background: var(--background); padding-inline: 24px; }
 .welcome-card { width: min(460px, calc(100% - 2rem)); align-self: center; justify-self: center; display: grid; gap: 1rem; padding: clamp(1.25rem, 5vw, 2rem); margin: 1rem 0 4rem; }
+.welcome-card form { display: grid; gap: 1rem; }
 .welcome-card .button, .welcome-card button, .invitation button { justify-self: start; }
 .welcome-icon { display: grid; place-items: center; width: 44px; height: 44px; background: var(--logo-surface); color: var(--logo-ink); border-radius: .6rem; }
 .invitation { display: grid; gap: 1rem; padding: 1.25rem; }

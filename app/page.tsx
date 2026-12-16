@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
+import { readSignInLink } from '../lib/sign-in-link';
 import type { Plan, PlanTask, snapshot } from '../lib/workflow';
 
 type Data = ReturnType<typeof snapshot>;
@@ -14,6 +15,8 @@ const home: View = { section: 'projects', project: '', task: '', invite: '' };
 const refreshInterval = 5_000;
 const snapshotLifetime = 10_000;
 const mutationTimeout = 20_000;
+// First-publisher link requests and redemption can each span several managed calls.
+const signInTimeout = 90_000;
 const reconnecting = <p className="notice" role="status">Your work is temporarily unavailable. Reconnecting…</p>;
 
 function locationView(): View {
@@ -32,8 +35,8 @@ class RequestError extends Error {
 }
 
 async function request<T>(path = '', options?: RequestInit): Promise<T> {
-  const deadline = options?.method === 'POST' ? AbortSignal.timeout(mutationTimeout) : undefined;
-  const response = await fetch(api + path, { cache: 'no-store', signal: deadline, ...options });
+  const signal = options?.signal ?? (options?.method === 'POST' ? AbortSignal.timeout(mutationTimeout) : undefined);
+  const response = await fetch(api + path, { cache: 'no-store', ...options, signal });
   if (response.status === 401 && !options?.method) {
     await response.text();
     throw new Error('signed-out');
@@ -424,6 +427,12 @@ export default function Home() {
   const [refreshAfterSave, setRefreshAfterSave] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
   const [mobile, setMobile] = useState(false);
+  const [signInForm, setSignInForm] = useState(false);
+  const [signInCode, setSignInCode] = useState<ReturnType<typeof readSignInLink>>();
+  const scrubbedSignInUrl = useRef<string>(null);
+  const [signInStatus, setSignInStatus] = useState('');
+  const [signInError, setSignInError] = useState('');
+  const [signInPending, setSignInPending] = useState(false);
   const [failedSignIn, setFailedSignIn] = useState(false);
   const [failedInvite, setFailedInvite] = useState<{ token: string; reason: 'account' | 'unavailable' }>();
   const mobileToggle = useRef<HTMLButtonElement>(null);
@@ -452,8 +461,21 @@ export default function Home() {
   useEffect(() => {
     const controller = new AbortController();
     function sync() {
+      const link = readSignInLink(window.location.href, window.location.origin);
+      const entry = new URLSearchParams(window.location.search).get('signin');
+      setSignInForm(Boolean(link || entry === 'start' || entry === 'link'));
+      if (link) {
+        setSignInCode(link);
+        const safe = new URLSearchParams(link.query);
+        safe.set('signin', 'link');
+        window.history.replaceState(null, '', '/?' + safe);
+        scrubbedSignInUrl.current = window.location.href;
+      } else if (window.location.href !== scrubbedSignInUrl.current) {
+        setSignInCode(undefined);
+        scrubbedSignInUrl.current = null;
+      }
       setView(locationView());
-      setFailedSignIn(new URLSearchParams(window.location.search).get('signin') === 'failed');
+      setFailedSignIn(entry === 'failed');
     }
     window.addEventListener('popstate', sync);
     readSnapshot(controller.signal).then(result => {
@@ -577,7 +599,7 @@ export default function Home() {
       navigate({ ...home, project: response.result, focusProject: payload.action === 'launch' });
     }
     setStatus(response.delivery === 'accepted' ? 'Invitation accepted by the mail service.' : response.delivery === 'queued' ?
-      'Invitation saved for scheduled delivery.' : response.delivery === 'expired' ?
+      'Invitation saved for scheduled delivery.' : ['expired', 'unconfirmed'].includes(response.delivery ?? '') ?
         'Delivery could not be confirmed. Use Resend invitation to send a new link.' : response.delivery === 'superseded' ?
         'This invitation was replaced. Ask the contact to use the latest invitation.' : 'Saved.');
     await refreshSavedSnapshot();
@@ -601,6 +623,36 @@ export default function Home() {
   for (const key of ['invite', 'project', 'task'] as const) if (view[key]) query.set(key, view[key]);
   const loginLink = api + '/auth/login?' + query.toString();
   const signInFeedback = failedSignIn && <p className="notice danger" role="alert">Sign-in could not finish. Try signing in again to continue.</p>;
+  async function signIn(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const values = new FormData(event.currentTarget);
+    const address = values.get('email');
+    const pasted = String(values.get('link') ?? '').trim();
+    const link = signInCode ?? (pasted ? readSignInLink(pasted, window.location.origin) : undefined);
+    setSignInError('');
+    setSignInStatus('');
+    if (pasted && !link) {
+      setSignInError('Use a sign-in link for this Harborstep workspace.');
+      return;
+    }
+    setSignInPending(true);
+    try {
+      const result = await request<{ destination?: string }>(link
+        ? '/auth/redeem?' + link.query : '/auth/link?' + query.toString(), {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(signInTimeout),
+        body: JSON.stringify({ email: address, ...(link ? { code: link.code } : {}) }),
+      });
+      if (result.destination) window.location.assign(result.destination);
+      else setSignInStatus('If this address has access, you’ll receive a sign-in link. Open it or paste it below.' +
+        (view.invite ? ' If your invitation expired or was replaced, ask your project lead for a new invitation.' : ''));
+    } catch (failure) {
+      setSignInError(message(failure));
+    } finally {
+      setSignInPending(false);
+    }
+  }
+
   const invitationFailure = failedInvite?.token === view.invite ? failedInvite.reason : undefined;
   const unavailableDeepLink = view.project && (!selected || (view.task && !selected.tasks.some(task => task.id === view.task)));
 
@@ -615,7 +667,7 @@ export default function Home() {
     mobileToggle.current?.focus();
   }
 
-  if (!data || session !== 'in') {
+  if (!data || session !== 'in' || signInForm) {
     return <main className="welcome">
       <div className="brand"><Logo /> Harborstep</div>
       <section className="surface welcome-card">
@@ -624,7 +676,18 @@ export default function Home() {
         <p>Open your onboarding workspace to coordinate milestones, tasks and evidence.</p>
         {signInFeedback}
         {error && <p className="notice danger" role="alert">{error}</p>}
-        {(session === 'out' || failedSignIn) && <a className="button primary" href={query.size ? loginLink + '&switch=1' : loginLink}>Sign in to Harborstep</a>}
+        {(session === 'out' || failedSignIn) && !signInForm && <a className="button primary" href={query.size ? loginLink + '&switch=1' : loginLink}>Sign in to Harborstep</a>}
+        {signInForm && <form onSubmit={signIn}>
+          <label>Email address<input name="email" type="email" autoComplete="email" required maxLength={254} disabled={signInPending} /></label>
+          {!signInCode && <label>Sign-in link (if you have one)<input name="link" type="url" autoComplete="off" disabled={signInPending} /></label>}
+          {signInStatus && <p className="notice" role="status">{signInStatus}</p>}
+          {signInError && <p className="notice danger" role="alert">{signInError}</p>}
+          <button className="primary" disabled={signInPending}>{signInPending ? 'Please wait…' : signInCode ? 'Sign in' : 'Continue'}</button>
+          {signInCode && <button type="button" disabled={signInPending} onClick={() => {
+            setSignInCode(undefined);
+            setSignInError('');
+          }}>Request a new link</button>}
+        </form>}
         {session === 'loading' && <p role="status">Checking your session…</p>}
         {session === 'error' && <button onClick={() => {
           setError('');

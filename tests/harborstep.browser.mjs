@@ -46,7 +46,7 @@ function launch(state) {
   return state.projects[0];
 }
 
-async function session(t, state, actor, { phone = false, loseLaunch = false, loseInvite = false, loseUpload = false, loseAction, failSnapshot, onSnapshot, onUpload } = {}) {
+async function session(t, state, actor, { phone = false, loseLaunch = false, loseInvite = false, loseUpload = false, loseAction, failSnapshot, onSnapshot, onUpload, onAuthLink, onAuthRedeem } = {}) {
   const context = await browser.newContext({
     viewport: phone ? { width: 375, height: 812 } : { width: 1440, height: 900 },
   });
@@ -54,6 +54,14 @@ async function session(t, state, actor, { phone = false, loseLaunch = false, los
   await context.route(/\/api\/workspace(?:[/?]|$)/, async route => {
     const request = route.request();
     const url = new URL(request.url());
+    if (url.pathname.endsWith('/auth/link') && onAuthLink) {
+      await onAuthLink(request.postDataJSON(), url.search);
+      return route.fulfill({ json: { accepted: true } });
+    }
+    if (url.pathname.endsWith('/auth/redeem') && onAuthRedeem) {
+      actor = await onAuthRedeem(request.postDataJSON(), url.search);
+      return route.fulfill({ json: { destination: origin + '/' + url.search } });
+    }
     try {
       if (url.pathname.endsWith('/auth/logout')) {
         actor = undefined;
@@ -158,36 +166,51 @@ test('stationary lead view updates evidence and dependency readiness from the co
   const project = launch(state);
   apply(state, lead, { action: 'invite', project: project.id, email: contact.email }, leads);
   apply(state, contact, { action: 'redeem', token: state.mail[0].token }, leads);
-  const [prerequisite] = project.tasks;
+  const [prerequisite, dependent] = project.tasks;
+  const projectAddress = origin + '/?project=' + project.id;
   const customer = await session(t, state, contact);
-  await customer.goto(origin + '/?project=' + project.id + '&task=' + prerequisite.id);
+  await customer.goto(projectAddress);
+  await customer.getByRole('button', { name: /Customer approval/ }).click();
+  const customerComplete = customer.getByRole('region', { name: prerequisite.title, exact: true })
+    .getByRole('button', { name: 'Mark complete', exact: true });
+  await expect(customerComplete).toBeEnabled();
   const page = await session(t, state, lead);
-  const address = origin + '/?project=' + project.id + '&task=' + prerequisite.id;
-  await page.goto(address);
+  const prerequisiteAddress = projectAddress + '&task=' + prerequisite.id;
+  await page.goto(prerequisiteAddress);
   await page.bringToFront();
   await expect(page.getByRole('button', { name: /Lead review.*Blocked/ })).toBeVisible();
   await expect(page.getByText('0 of 2 tasks complete')).toBeVisible();
   await expect(page.getByRole('link', { name: 'approval.txt' })).toHaveCount(0);
-  await page.evaluate(() => {
-    window.__leadDocument = { focusChanges: 0, startedFocused: document.hasFocus() };
+  const watchLeadDocument = () => page.evaluate(() => {
+    window.__leadDocument = { focusChanges: 0, startedFocused: document.hasFocus() && !document.hidden };
     for (const event of ['focus', 'blur', 'popstate']) {
       window.addEventListener(event, () => { window.__leadDocument.focusChanges++; });
     }
   });
+  const verifyLeadDocument = async address => {
+    await expect(page).toHaveURL(address);
+    assert.deepEqual(await page.evaluate(() => window.__leadDocument), { focusChanges: 0, startedFocused: true });
+  };
+  await watchLeadDocument();
   await customer.evaluate(async ({ project, task }) => {
     const upload = await fetch('/api/workspace/evidence/' + project + '/' + task, { method: 'POST', body: 'yes' });
     if (!upload.ok) throw new Error('Upload failed');
-    const complete = await fetch('/api/workspace', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'complete', project, task }),
-    });
-    if (!complete.ok) throw new Error('Completion failed');
   }, { project: project.id, task: prerequisite.id });
   await expect(page.getByRole('link', { name: 'approval.txt' })).toBeVisible({ timeout: 8_000 });
+  await verifyLeadDocument(prerequisiteAddress);
+  const address = projectAddress + '&task=' + dependent.id;
+  await page.goto(address);
+  await page.bringToFront();
+  const leadComplete = page.getByRole('region', { name: dependent.title, exact: true })
+    .getByRole('button', { name: 'Mark complete', exact: true });
+  await expect(leadComplete).toBeDisabled();
+  await watchLeadDocument();
+  await customerComplete.evaluate(button => button.click());
+  await expect(customer.getByText('Saved.', { exact: true })).toBeVisible();
+  await expect(leadComplete).toBeEnabled({ timeout: 8_000 });
   await expect(page.getByRole('button', { name: /Lead review.*Open/ })).toBeVisible();
   await expect(page.getByText('1 of 2 tasks complete')).toBeVisible();
-  await expect(page).toHaveURL(address);
-  assert.deepEqual(await page.evaluate(() => window.__leadDocument), { focusChanges: 0, startedFocused: true });
+  await verifyLeadDocument(address);
 });
 
 test('the former contact loses the open task and its shared content after reassignment', async t => {
@@ -339,7 +362,11 @@ test('invitation failure offers safe recovery and account switching keeps the in
   const expiredPage = await session(t, state, contact);
   await expiredPage.goto(origin + '/?invite=' + expired);
   const expiredAlert = expiredPage.getByRole('region', { name: 'Project invitation' }).getByRole('alert');
-  await expiredPage.getByRole('button', { name: 'Accept invitation' }).click();
+  const [expiredResponse] = await Promise.all([
+    expiredPage.waitForResponse(response => response.url() === origin + '/api/workspace' && response.request().method() === 'POST'),
+    expiredPage.getByRole('button', { name: 'Accept invitation' }).click(),
+  ]);
+  assert.equal(expiredResponse.status(), 410);
   await expect(expiredAlert).toContainText(/ask your project lead for a new link/i);
   await expect(expiredPage.getByRole('button', { name: 'Accept invitation' })).toHaveCount(0);
   await expect(expiredPage.getByRole('button', { name: 'Switch account' })).toHaveCount(0);
@@ -415,6 +442,160 @@ test('failed sign-in feedback and retry links survive with or without a workspac
       await expect(page).toHaveURL(origin + '/?' + destination);
       await expect(page.getByRole('main').getByRole('alert')).toHaveCount(0);
     }
+  }
+});
+
+test('managed sign-in preserves a pending invitation through email-link redemption', async t => {
+  const page = await session(t, workspace(), undefined, { phone: true });
+  const destination = '/?invite=fixture_invitation';
+  const providerLink = 'https://tenant.example.test/action?' + new URLSearchParams({
+    oobCode: 'fixture-code', continueUrl: origin + destination + '&signin=link',
+  });
+  const attempts = [];
+  await page.route('**/api/workspace/auth/*', async route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (url.pathname.endsWith('/login')) {
+      return route.fulfill({ status: 303, headers: { location: origin + destination + '&signin=start' } });
+    }
+    attempts.push([url.pathname, url.search, request.postDataJSON()]);
+    return route.fulfill({ json: url.pathname.endsWith('/redeem') ? { destination: origin + destination } : { accepted: true } });
+  });
+  await page.goto(origin + destination + '&signin=failed');
+  await page.getByRole('link', { name: 'Sign in to Harborstep' }).click();
+  await page.getByLabel('Email address').fill(contact.email);
+  await page.getByRole('button', { name: 'Continue', exact: true }).click();
+  await expect(page.getByRole('status')).toContainText('receive a sign-in link');
+  await page.getByLabel('Sign-in link (if you have one)').fill(providerLink);
+  await page.getByRole('button', { name: 'Continue', exact: true }).click();
+  await expect(page).toHaveURL(origin + destination);
+  assert.deepEqual(attempts, [
+    ['/api/workspace/auth/link', '?invite=fixture_invitation', { email: contact.email }],
+    ['/api/workspace/auth/redeem', '?invite=fixture_invitation', { email: contact.email, code: 'fixture-code' }],
+  ]);
+});
+
+test('a signed-out contact gets recovery guidance on an expired invitation and can accept its replacement', async t => {
+  const state = workspace();
+  const project = launch(state);
+  const invite = now => apply(state, lead, { action: 'invite', project: project.id, email: contact.email }, leads, now);
+  invite(new Date('2025-01-01'));
+  const expired = state.mail[0].token;
+  let replacement;
+  let exchanges = 0;
+  const page = await session(t, state, undefined, { phone: true, onAuthRedeem(data, query) {
+    assert.deepEqual(data, { email: contact.email, code: 'replacement-code' });
+    assert.equal(query, '?invite=' + replacement);
+    exchanges++;
+    return contact;
+  } });
+  await page.route('**/api/workspace/auth/login?*', route => {
+    const { search } = new URL(route.request().url());
+    const destination = new URLSearchParams(search);
+    destination.delete('switch');
+    destination.set('signin', 'start');
+    return route.fulfill({ status: 303, headers: { location: origin + '/?' + destination } });
+  });
+  await page.route('**/api/workspace/auth/link?*', route => {
+    assert.equal(new URL(route.request().url()).search, '?invite=' + expired);
+    assert.deepEqual(route.request().postDataJSON(), { email: contact.email });
+    return route.fulfill({ json: { accepted: true } });
+  });
+  await page.goto(origin + '/?invite=' + expired);
+  await page.getByRole('link', { name: 'Sign in to Harborstep' }).click();
+  await page.getByLabel('Email address').fill(contact.email);
+  await page.getByRole('button', { name: 'Continue', exact: true }).press('Enter');
+  const guidance = page.getByRole('status');
+  await expect(guidance).toContainText('ask your project lead for a new invitation');
+  for (const detail of [expired, project.name, contact.email]) await expect(guidance).not.toContainText(detail);
+  assert.equal(exchanges, 0);
+
+  invite(new Date());
+  replacement = state.mail[0].token;
+  assert.notEqual(replacement, expired);
+  const destination = '/?invite=' + replacement;
+  await page.goto(origin + destination + '&oobCode=replacement-code');
+  await page.getByLabel('Email address').fill(contact.email);
+  await page.getByRole('button', { name: 'Sign in', exact: true }).press('Enter');
+  await page.getByRole('button', { name: 'Accept invitation', exact: true }).click();
+  await expect(page).toHaveURL(origin + '/?project=' + project.id);
+  await expect(page.getByRole('heading', { name: project.name, exact: true })).toBeVisible();
+  assert.equal(exchanges, 1);
+});
+
+async function controlRequestClock(page) {
+  await page.clock.install();
+  // Use the controllable page clock for fetch timeouts in this journey.
+  await page.addInitScript(() => {
+    AbortSignal.timeout = milliseconds => {
+      const controller = new AbortController();
+      window.setTimeout(() => controller.abort(new DOMException('Request timed out', 'TimeoutError')), milliseconds);
+      return controller.signal;
+    };
+  });
+}
+
+test('managed redemption can finish after the ordinary mutation deadline', async t => {
+  const state = workspace();
+  const project = launch(state);
+  const query = '?project=' + project.id + '&task=' + project.tasks[1].id;
+  let exchanges = 0;
+  const release = Promise.withResolvers();
+  const page = await session(t, state, undefined, { async onAuthRedeem(data, destination) {
+    assert.deepEqual(data, { email: lead.email, code: 'publisher-code' });
+    assert.equal(destination, query);
+    exchanges++;
+    await release.promise;
+    return lead;
+  } });
+  await controlRequestClock(page);
+  const address = origin + '/' + query;
+  try {
+    await page.goto(address + '&oobCode=publisher-code');
+    await page.getByLabel('Email address').fill(lead.email);
+    await Promise.all([
+      page.waitForRequest(origin + '/api/workspace/auth/redeem' + query, { timeout: 5_000 }),
+      page.getByRole('button', { name: 'Sign in', exact: true }).click(),
+    ]);
+    await page.clock.runFor(31_000);
+    await expect(page.getByRole('button', { name: 'Please wait…', exact: true })).toBeDisabled();
+    release.resolve();
+    await expect(page).toHaveURL(address);
+    await expect(page.getByRole('heading', { name: 'Lead review', exact: true })).toBeVisible();
+    assert.equal(exchanges, 1);
+  } finally {
+    release.resolve();
+  }
+});
+
+test('the first publisher can request a sign-in link after the ordinary mutation deadline', async t => {
+  const state = workspace();
+  const project = launch(state);
+  const query = '?project=' + project.id + '&task=' + project.tasks[1].id;
+  const entry = origin + '/' + query + '&signin=start';
+  const release = Promise.withResolvers();
+  const requests = [];
+  const page = await session(t, state, undefined, { phone: true, async onAuthLink(data, destination) {
+    requests.push([data, destination]);
+    await release.promise;
+  } });
+  await controlRequestClock(page);
+  try {
+    await page.goto(entry);
+    await page.getByLabel('Email address').fill(lead.email);
+    await Promise.all([
+      page.waitForRequest(origin + '/api/workspace/auth/link' + query, { timeout: 5_000 }),
+      page.getByRole('button', { name: 'Continue', exact: true }).press('Enter'),
+    ]);
+    await page.clock.runFor(24_000);
+    await expect(page.getByRole('button', { name: 'Please wait…', exact: true })).toBeDisabled();
+    release.resolve();
+    await expect(page.getByRole('status')).toContainText('receive a sign-in link');
+    await expect(page.getByRole('main').getByRole('alert')).toHaveCount(0);
+    await expect(page).toHaveURL(entry);
+    assert.deepEqual(requests, [[{ email: lead.email }, query]]);
+  } finally {
+    release.resolve();
   }
 });
 
@@ -658,6 +839,49 @@ test('retry recovers a stalled first snapshot and preserves the invitation desti
     await invite.getByRole('button', { name: 'Accept invitation', exact: true }).click();
     await expect(page).toHaveURL(origin + '/?project=' + project.id);
     await expect(page.getByRole('heading', { name: project.name, exact: true })).toBeVisible();
+  } finally {
+    release.resolve();
+  }
+});
+
+test('keyboard retry preserves the scrubbed sign-in code through a stalled session check', async t => {
+  const state = workspace();
+  const project = launch(state);
+  const query = '?project=' + project.id + '&task=' + project.tasks[1].id;
+  const address = origin + '/' + query;
+  let exchanges = 0;
+  const page = await session(t, state, undefined, { onAuthRedeem(data, destination) {
+    assert.deepEqual(data, { email: lead.email, code: 'original-code' });
+    assert.equal(destination, query);
+    exchanges++;
+    return lead;
+  } });
+  const release = Promise.withResolvers();
+  await page.route('**/api/workspace', async route => {
+    await release.promise;
+    await route.abort('failed').catch(() => {});
+  }, { times: 1 });
+  try {
+    await page.goto(address + '&oobCode=original-code');
+    const retry = page.getByRole('button', { name: 'Retry', exact: true });
+    await expect(retry).toBeVisible({ timeout: 8_000 });
+    await expect(page).toHaveURL(address + '&signin=link');
+    await page.evaluate(() => { window.__snapshotRetryDocument = true; });
+    await Promise.all([
+      page.waitForResponse(response => response.url() === origin + '/api/workspace' && response.status() === 401),
+      retry.press('Enter'),
+    ]);
+    await expect(page.getByText('Checking your session…', { exact: true })).toHaveCount(0);
+    const submit = page.getByRole('button', { name: 'Sign in', exact: true });
+    await expect(submit).toBeVisible();
+    await expect(page).toHaveURL(address + '&signin=link');
+    assert.equal(await page.evaluate(() => window.__snapshotRetryDocument), true);
+    await expect(page.getByLabel('Sign-in link (if you have one)')).toHaveCount(0);
+    await page.getByLabel('Email address').fill(lead.email);
+    await submit.press('Enter');
+    await expect(page).toHaveURL(address);
+    await expect(page.getByRole('heading', { name: 'Lead review', exact: true })).toBeVisible();
+    assert.equal(exchanges, 1);
   } finally {
     release.resolve();
   }

@@ -12,8 +12,17 @@ secrets:
     file: /run/neander/secrets/neander_environment
 x-neander:
   contract_version: 2
+  migration: nextjs-drizzle
   managed_services:
-    web: [storage]
+    web: [auth, storage, email, scheduling]
+  functions:
+    harborstep-reminders:
+      source: lambda
+      runtime: nodejs22.x
+      handler: reminders.handler
+      environment:
+        HARBORSTEP_ORIGIN:
+          binding: public_origin
   ingress:
     service: web
     port: 8080
@@ -36,6 +45,18 @@ x-neander:
       source: generated
       provider: null
       generator: opaque-random
+    - service: web
+      name: NEANDER_AUTH_FIRST_PUBLISHER_URL
+      required: false
+      source: provisioned
+      provider: IdentityPlatform
+    - service: web
+      name: HARBORSTEP_REMINDER_FUNCTION_ARN
+      required: true
+      source: provisioned
+      provider: Neander
+      binding: function_arn
+      resource: harborstep-reminders
   probes:
     - path: /api/health
       success_status_range: 2xx

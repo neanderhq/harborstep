@@ -64,7 +64,7 @@ acceptance; see [release procedure](docs/acceptance.md).
 
 - `app/`: Harborstep UI and HTTP routes.
 - `lib/`: onboarding workflow, authorization and managed service adapters.
-- `db/`: explicit schema migration.
+- `drizzle/`: explicit PostgreSQL migration and journal.
 - `.github/`: CI, CODEOWNERS and PR checklist.
 - `.neander/`: deployment recipe, Dockerfile and entrypoint.
 - `scripts/`, `tests/`: verification and repository setup tools.

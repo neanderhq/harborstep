@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 
 export type Owner = 'lead' | 'customer';
 export type Actor = { email: string; name: string; subject: string; lead: boolean };
-export type Lead = { email: string; name: string };
+export type Lead = { email: string; name: string; subject?: string };
 export type PlanTask = { id: string; title: string; milestone: string; owner: Owner; days: number; dependencies: string[] };
 export type Plan = { id: string; name: string; tasks: PlanTask[]; version?: number };
 type CreationRequest = { key: string; details: string };
@@ -26,11 +26,15 @@ export type Mail = {
   invitationUpdate?: number; superseded?: true;
   reminderHandoff?: { key: string; expires: string };
   reminderAttemptedAt?: string;
+  invitationAttemptedAt?: string;
+  mailProvider?: 'ses';
+  providerMessageId?: string;
   reminderResolution?: { outcome: 'accepted' | 'not-accepted'; evidence: string; resolvedAt: string };
 };
 export type Workspace = {
   plans: StoredPlan[]; projects: Project[]; invites: Invite[]; mail: Mail[];
   inviteRequests?: InviteRequest[]; templateSeeded?: true;
+  reminderSchedule?: { fingerprint: string; arn: string; lastRun?: string; invocation?: string };
 };
 
 export function deferMail(state: Workspace, id: string) {
@@ -51,11 +55,10 @@ const day = 86_400_000;
 export const id = () => randomUUID();
 export const date = (now: Date) => now.toISOString().slice(0, 10);
 const addDays = (now: Date, days: number) => new Date(now.getTime() + day * days);
-// Leave time for a retry to finish inside the provider's 24-hour idempotency window.
+// Bound retries of confirmed rejections and retention of active invitation payloads.
 export const mailCutoff = (now: Date) => new Date(now.getTime() - 23 * 3_600_000).toISOString();
 export const pendingMail = (mail: Mail, cutoff: string) =>
-  !mail.sent && !mail.reminderResolution && (mail.reminderAttemptedAt ?? mail.created) >= cutoff &&
-  (mail.kind !== 'reminder' || !mail.payload || mail.privateReminder === true);
+  !mail.sent && !mail.reminderResolution && (mail.reminderAttemptedAt ?? mail.created) >= cutoff;
 const missing = () => new AppError(404, 'This item is unavailable.');
 export const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 
@@ -134,7 +137,7 @@ export function snapshot(state: Workspace, actor: Actor, leads: Lead[], now = ne
   return {
     actor: { email: actor.email, name: actor.name, lead: actor.lead },
     today: date(now),
-    leads: actor.lead ? leads : [],
+    leads: actor.lead ? leads.map(({ email, name }) => ({ email, name })) : [],
     plans: actor.lead ? state.plans.map(({ id, name, tasks, version }) => ({ id, name, tasks, version: version ?? 0 })) : [],
     projects: projects.map(project => ({
       id: project.id, name: project.name, customer: project.customer,
@@ -146,8 +149,9 @@ export function snapshot(state: Workspace, actor: Actor, leads: Lead[], now = ne
       ])] : [],
       contactNames: actor.lead ? (project.contactNames ?? {}) : {},
       failedInvitations: actor.lead ? state.mail.filter(mail =>
-        mail.kind === 'invitation' && mail.project === project.id && !mail.sent &&
-        mail.created < mailCutoff(now) && !Object.hasOwn(project.contacts, mail.to),
+        mail.kind === 'invitation' && mail.project === project.id &&
+        ['unconfirmed', 'expired'].includes(invitationStatus(mail, now)) &&
+        !Object.hasOwn(project.contacts, mail.to),
       ).map(mail => mail.to) : [],
       tasks: project.tasks.filter(task => actor.lead || (task.owner === 'customer' && task.assignee === actor.email))
         .map(task => ({
@@ -306,13 +310,41 @@ export function redeem(state: Workspace, actor: Actor, token: string, now = new 
   return project.id;
 }
 
+export function invitationSendFenced(mail: Mail) {
+  return Boolean(mail.invitationAttemptedAt || mail.reminderHandoff || (mail.payload && mail.mailProvider !== 'ses'));
+}
+
+function activeMailHandoff(mail: Mail, now: Date) {
+  return Boolean(mail.reminderHandoff && mail.reminderHandoff.expires > now.toISOString());
+}
+
+export function invitationStatus(mail: Mail | undefined, now: Date) {
+  if (!mail || mail.superseded) return 'superseded';
+  if (mail.sent) return 'accepted';
+  if (activeMailHandoff(mail, now)) return 'queued';
+  if (invitationSendFenced(mail)) return 'unconfirmed';
+  return mail.created < mailCutoff(now) ? 'expired' : 'queued';
+}
+
+export function unconfirmedReminders(state: Workspace, now = new Date()) {
+  return state.mail.flatMap(row => row.kind === 'reminder' && !row.sent && row.reminderAttemptedAt ? [{
+    id: row.id, project: row.project, task: row.task, recipient: row.to,
+    provider: row.mailProvider ?? 'historical',
+    providerReference: row.mailProvider === 'ses' ? row.id : 'harborstep-' + row.id,
+    firstAttemptAt: row.reminderAttemptedAt,
+    reconcilable: !activeMailHandoff(row, now),
+  }] : []);
+}
+
 function checkReminderHandoff(state: Workspace, project: string, task: string, now: Date) {
-  const unresolved = state.mail.filter(item => item.kind === 'reminder' && !item.sent && item.project === project &&
-    item.task === task && (item.reminderAttemptedAt || (item.reminderHandoff && item.reminderHandoff.expires > now.toISOString())));
-  if (unresolved.some(item => item.reminderAttemptedAt && item.reminderAttemptedAt < mailCutoff(now))) {
+  const unresolved = state.mail.filter(item =>
+    item.kind === 'reminder' && !item.sent && item.project === project && item.task === task);
+  if (unresolved.some(item => activeMailHandoff(item, now))) {
+    throw new AppError(409, 'A reminder is being sent. Retry the reassignment after the handoff finishes.');
+  }
+  if (unresolved.some(item => item.reminderAttemptedAt)) {
     throw new AppError(409, 'Reminder delivery is unconfirmed. Ask a Harborstep operator to reconcile it before reassigning.');
   }
-  if (unresolved.length) throw new AppError(409, 'A reminder is being sent or its delivery is unconfirmed. Retry the reassignment later.');
 }
 
 export function reconcileReminder(
@@ -327,8 +359,7 @@ export function reconcileReminder(
   if (!row) throw missing();
   if (row.reminderResolution?.outcome === outcome && row.reminderResolution.evidence === evidence && row.sent === acceptedAt) return;
   const attempted = row.reminderAttemptedAt;
-  if (row.sent || row.reminderResolution || !attempted || attempted >= mailCutoff(now) ||
-    (row.reminderHandoff && row.reminderHandoff.expires > now.toISOString())) {
+  if (row.sent || row.reminderResolution || !attempted || activeMailHandoff(row, now)) {
     throw new AppError(409, 'This reminder is unavailable for reconciliation.');
   }
   if (outcome === 'accepted') {

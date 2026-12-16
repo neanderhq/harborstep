@@ -1,75 +1,40 @@
 # Harborstep managed runtime
 
-Harborstep is an operator-managed onboarding workspace. An internal lead signs in, creates a plan, and launches a project. A customer contact receives an invitation and signs in with that verified address. The contact sees only projects they joined and tasks currently assigned to them. Internal attachments and internal-task comments stay private. Go-live requires every task to be complete. Deadlines and reminder dates use UTC.
+Harborstep runs one onboarding workspace per Neander deployment. The first publisher uses the verified address on their Neander account. Harborstep checks the publisher endpoint using its workload identity and claims the lead role against that tenant's UID in PostgreSQL. Invited contacts use the same sign-in flow, then redeem their recipient-bound project invitation. A sign-in link proves email ownership. An invitation grants project access. Neither link grants a lead role.
 
-## Bindings
+## Runtime bindings
 
-The Compose declaration requests a managed database, public origin, generated
-session secret and private storage for each deployment. The template initializer
-applies the schema before seeding. Fresh staging qualification still requires
-the native managed identity and email ports, a managed reminder handler, and
-headless certification.
+[Compose](../.neander/compose.yaml) requests PostgreSQL, Identity Platform, private storage, SES, and EventBridge Scheduler. Neander supplies these bindings alongside the application's HTTPS origin and generated session secret.
 
-| Binding | Contract |
+| Binding | Use |
 | --- | --- |
-| `HARBORSTEP_ORIGIN` | Public HTTPS origin without a path or trailing slash |
-| `DATABASE_URL` | Provisioned PostgreSQL connection string. The app uses the standard PostgreSQL protocol and honors the connection's TLS settings. |
-| `HARBORSTEP_OIDC_ISSUER`, `HARBORSTEP_OIDC_CLIENT_ID`, `HARBORSTEP_OIDC_CLIENT_SECRET` | Dedicated managed OIDC client with discovery, authorization code + S256 PKCE, client-secret POST, and UserInfo exposing a stable `sub` and boolean `email_verified`. Register the exact origin plus `/api/workspace/auth/callback`. |
-| `HARBORSTEP_SESSION_SECRET` | Random server-only secret of at least 32 bytes for signed, expiring cookies |
-| `NEANDER_STORAGE_BUCKET` | Neander's private Google Cloud Storage bucket. The app uses short-lived credentials from the runtime workload identity and checks access before download. |
-| `RESEND_API_KEY`, `HARBORSTEP_MAIL_FROM` | Managed Resend send authorization and a verified Harborstep sender for this environment. Disable link tracking for invitation and task URLs. |
-| `HARBORSTEP_SCHEDULER_SECRET` | Random secret of at least 32 characters. Configure the managed HTTPS scheduler to send `POST /api/workspace/jobs/reminders` with this environment's bearer authorization and retries. |
+| `DATABASE_URL` | Neon PostgreSQL connection string with provider TLS configuration |
+| `HARBORSTEP_ORIGIN`, `HARBORSTEP_SESSION_SECRET` | Environment-specific links, signed app sessions and scoped scheduler authorization |
+| `NEANDER_AUTH_PROJECT_ID`, `NEANDER_AUTH_TENANT_ID`, `NEANDER_AUTH_API_KEY` | Native tenant email-link exchange and verified account lookup |
+| `NEANDER_AUTH_FIRST_PUBLISHER_URL` | Verified first publisher identity for workspace setup |
+| `NEANDER_STORAGE_BUCKET` | Private evidence storage using Google runtime workload identity |
+| `NEANDER_EMAIL_FROM`, `AWS_SES_CONFIGURATION_SET` | Managed sender and SES delivery configuration |
+| `AWS_REGION`, runtime AWS credentials, `AWS_SCHEDULER_GROUP`, `AWS_SCHEDULER_EXECUTION_ROLE_ARN`, `HARBORSTEP_REMINDER_FUNCTION_ARN` | Signed SES and Scheduler requests, Scheduler group and permission to invoke the declared function |
 
-Before changing the storage binding on an environment that already has evidence,
-verify that the managed bucket contains its existing `harborstep/` objects with
-the same keys. Attachment records do not carry bucket names.
+Neander runs the explicit migration profile before rollout. The runner takes a database advisory lock and applies [the migration](../drizzle/0000_harborstep.sql) through Drizzle. The template seed reuses that runner and adds one fictional plan on first use. It creates no project, account, invitation, or mail. For a deployment with existing Harborstep data, the first verified sign-in in the managed tenant binds the previous lead or contact membership to the new UID for that address. Check that the current storage bucket retains the existing evidence keys before switching database or bucket bindings.
 
-The template initializer applies [the migration](../db/001_harborstep.sql) using the provisioned initializer database role. That role needs schema creation and seed write access. Give the runtime role SELECT on `harborstep_leads` and SELECT/UPDATE on `harborstep_workspace`. The app stores one team per deployment. Register each internal lead by inserting their verified, lowercase test address and display name in `harborstep_leads`. Lead role changes take effect on the next app request. Contacts join by redeeming a seven-day invitation bound to the recipient's managed identity. Use the issuer's account recovery and verification flows for lost access. Operators handle removal of a contact's active membership when required.
+Evidence upload uses an opaque, create-only object key. Downloads recheck project membership, task ownership and file visibility before fetching bytes. An object written before a failed database update stays private. Use normal database backups and bucket retention for recovery.
 
-Start scheduled checks throughout the day to drain invitations and due or overdue reminders. The app deduplicates reminders by environment database, UTC date, project, task and current owner. Before attempting delivery it skips obsolete assignments and completed work. The endpoint returns a retryable response when send failures or more queued deliveries remain. A reminder retries with its original provider key and payload for up to 23 hours from its first handoff attempt. Until acceptance is confirmed, the affected task cannot be reassigned and no new reminder key is issued for that recipient and task. A handoff still unconfirmed after the retry window requires provider reconciliation before reassignment can resume. A lead can send a fresh invitation if earlier delivery expires. Preview/staging qualification requires actual inbox delivery and correct links, including the identity provider's verification or recovery mail if used.
+## Scheduled reminders and mail
 
-A confirmed rejection of the first handoff releases the reassignment block. A
-rejected retry leaves any earlier unknown outcome in place. Scheduler results
-include an `unconfirmed` count when ineligible or out-of-window handoffs need
-provider reconciliation. Those rows do not consume the delivery batch.
+Opening the authenticated lead workspace or setting up a project registers the environment's recurring managed schedule. Workspace loads retry failed registration while it is missing, after responding to the browser. Email-link redemption returns the session and original destination independently. Scheduler invokes the declared Lambda, which forwards an origin-scoped authorization value to the Harborstep job. The job uses current UTC deadlines, completion, project state and assignee authorization to enqueue reminders. Reassigning, completing or deferring a task invalidates an unsent reminder. A short claim prevents another worker from sending the same item and prevents reassignment while a reminder handoff is in progress.
 
-### Reconciling a reminder
+Invitations and reminders share the existing HTML and plain-text renderer. The app stores the payload before handing it to SES and records the real SES message ID when SES accepts it. Confirmed rejections can retry with the same body. A timeout or an interrupted acceptance write leaves an unconfirmed attempt and fences further submissions for that reminder. SES acceptance and inbox delivery are separate observations. Unconfirmed reminders do not consume the delivery batch. Leads can issue a replacement invitation, which invalidates the previous link. Unattempted legacy reminders and reminders with a confirmed rejection can retry through SES using the current renderer. Unconfirmed legacy attempts retain their original provider reference and remain fenced.
 
-From the exact deployed source, an operator with authorized workspace database
-access can run `node scripts/reconcile-reminder.mjs list` with that environment's
-`DATABASE_URL` binding. The command lists expired handoffs with recipient,
-first-attempt time and original provider key. Keep this output in the
-operator session.
-
-Use authoritative provider records or provider support to confirm the terminal
-outcome of that specific request. An empty inbox, an expired idempotency key,
-or a rejection of a later retry cannot establish nonacceptance. Leave ambiguous
-rows fenced. Once confirmed, run one of these commands with a sanitized provider
-record or support case ID:
+The scheduler reports when a reminder needs reconciliation, and the lead-only `/api/workspace/jobs/status` lists the affected tasks and provider references. Use authorized workspace database access to run `node scripts/reconcile-reminder.mjs list`. Once the handoff has ended, use the `harborstep-delivery` tag for SES sends or the recorded historical reference to confirm acceptance or nonacceptance through authoritative provider records or support. Record a safe evidence reference and, for acceptance, the UTC acceptance timestamp. A timeout or missing delivery in an inbox is insufficient evidence to release the fence.
 
 ```sh
 node scripts/reconcile-reminder.mjs resolve ID accepted EVIDENCE_ID 2026-12-16T12:00:00.000Z
 node scripts/reconcile-reminder.mjs resolve ID not-accepted EVIDENCE_ID
 ```
 
-Use the provider's UTC acceptance timestamp for an accepted request. The
-operation records the outcome and releases reassignment without replaying the
-old request. A later tick can send the new assignee's reminder normally.
+## Verification
 
-Evidence bytes go to storage by opaque object key. The app checks project membership, task ownership and visibility before serving a download. If an upload succeeds and its database write fails, the resulting orphan remains private and has no downloadable app record. Operators can compare stored object keys with the attachment records before removing orphans. Use the normal DB backup and private bucket retention policies for operational recovery.
+Use Node 24 and `pnpm verify` for source checks. The test suite exercises SES command payloads against a fixture, along with recipient authorization, concurrent handoff, retry and cancellation. The migration and seed test starts a temporary PostgreSQL cluster using the runner's installed server tools and stops it on completion. For local use, run `node --test tests/template-postgres.test.mjs` with PostgreSQL server tools installed, set `PGBIN` to their directory, or supply a disposable loopback database in `HARBORSTEP_TEST_POSTGRES_URL`.
 
-## Synthetic first use
-
-On an empty workspace, **Load fictional pilot** creates a reusable plan and onboarding projects for Cedar Tools and Vale Studio. It does not create identities or send mail. Use controlled OIDC accounts and inboxes for tests that send invitations and reminders. Start the staging probe with the template-initialized plan and zero projects.
-
-For template seed verification, run `node .neander/seed.mjs --initialize` with
-the isolated initializer database binding. It applies the schema and seeds the reusable pilot plan. It
-creates no login, lead, project, invitation or mail. Rerunning the seed preserves
-saved edits and deletions.
-
-To exercise the declared seed command against PostgreSQL in a disposable schema,
-set `HARBORSTEP_TEST_POSTGRES_URL` to a dedicated loopback database and run
-`node --test tests/template-postgres.test.mjs`. The test applies the migration
-and checks that seed retries preserve the initial plan and subsequent edits.
-
-Run source checks with `pnpm verify`. Prompted managed checks use `pnpm probe:staging` as described in [PR evidence](pr-evidence.md).
+The isolated staging harness runs [the headless certifier](../.neander/certify.mjs) with its HTTPS origin and dedicated first-publisher mailbox. The certifier waits for actual tenant, invitation and scheduled reminder emails. It reopens saved plan and go-live data after a fresh sign-in and verifies private evidence bytes and anonymous denial. The [manual journey](pr-evidence.md) covers separate customer sessions, accessibility, inbox rendering, and a same-revision restart.

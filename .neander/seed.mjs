@@ -1,10 +1,9 @@
-import { readFile } from 'node:fs/promises';
-import { change, sql } from '../lib/services.ts';
+import { migrateDatabase } from './migrate.mjs';
+import { change } from '../lib/services.ts';
 import { seedTemplate } from '../lib/workflow.ts';
 
 export async function initializeTemplate() {
-  // Run the atomic migration before the first workspace read.
-  await sql(await readFile(new URL('../db/001_harborstep.sql', import.meta.url), 'utf8'));
+  await migrateDatabase();
   await change(seedTemplate);
 }
 

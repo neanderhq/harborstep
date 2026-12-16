@@ -63,6 +63,10 @@ export function verifyExpiredInvitation(record, { sourceEvidence, project, recip
 
 export function verifyEmailRecord(record, { kind, deployment, rendered, project, recipient, disposition }) {
   assert.equal(record?.kind, kind);
+  if (kind === 'identity-message-sign-in') {
+    assert.equal(rendered, true, 'The active sign-in sender requires mail evidence.');
+    assert.equal(record.disposition, 'mail');
+  }
   const { id, ...identity } = deployment;
   assert.equal(record.sourceEvidence, id);
   assert.deepEqual(deploymentIdentity(record.deployment, identity), identity);
@@ -75,6 +79,12 @@ export function verifyEmailRecord(record, { kind, deployment, rendered, project,
   assert.ok(['inbox-capture', 'provider-template'].includes(record.type));
   assert.match(record.sender, /\S/);
   assert.match(record.subject, /\S/);
+  for (const format of ['text/html', 'text/plain']) {
+    const body = record.bodies?.[format];
+    assert.equal(body?.present, true, `The reviewed message requires a ${format} body.`);
+    assert.equal(body.brand, 'Harborstep', `The ${format} body must identify Harborstep.`);
+    if (project) assert.equal(body.project, project, `The ${format} body must identify the intended project.`);
+  }
   if (project) {
     assert.equal(record.type, 'inbox-capture');
     assert.equal(record.project, project);
@@ -106,21 +116,31 @@ export function identityInventory(value) {
     assert.ok(match && !inventory.has(match[1]), 'Each identity message kind must have one explicit disposition.');
     inventory.set(match[1], match[2]);
   }
-  for (const kind of ['sign-in', 'verification', 'recovery']) assert.ok(inventory.has(kind));
+  assert.equal(inventory.get('sign-in'), 'mail', 'The active sign-in sender delivers email.');
+  for (const kind of ['verification', 'recovery']) assert.ok(inventory.has(kind));
   return inventory;
 }
 
 export function verifyReminderTick(value, phase, date, observedDate) {
   // Status, failed attempts, then current and former deliveries for each task.
   const expected = {
+    delivery: [200, 0, 1, 0, 1, 0],
     initial: [503, 1, 0, 0, 1, 0],
     retry: [200, 0, 1, 0, 1, 0],
     repeat: [200, 0, 1, 0, 1, 0],
   }[phase];
   assert.ok(expected);
   assert.match(date, /^\d{4}-\d{2}-\d{2}$/);
-  assert.equal(observedDate, date, 'The failure, retry and repeat checks must run on the same UTC date.');
+  assert.equal(observedDate, date, 'The reminder checks must run on the same UTC date.');
   const fields = value.trim().split(/\s+/);
   assert.ok(fields.every(field => /^\d+$/.test(field)));
   assert.deepEqual(fields.map(Number), expected);
+}
+
+export function verifyTaskLink(address, origin, project, task) {
+  const link = new URL(address);
+  assert.equal(link.origin, origin);
+  assert.equal(link.pathname, '/');
+  assert.equal(link.searchParams.get('project'), project);
+  assert.equal(link.searchParams.get('task'), task);
 }
