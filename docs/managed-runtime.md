@@ -5,10 +5,10 @@ Harborstep is an operator-managed onboarding workspace. An internal lead signs i
 ## Bindings
 
 The Compose declaration requests a managed database, public origin, generated
-session secret and private storage for each deployment. Fresh template
-initialization still requires a supported migration recipe, managed identity
-and email ports, and a declared managed reminder handler. The current runtime
-does not run schema changes at startup.
+session secret and private storage for each deployment. The template initializer
+applies the schema before seeding. Fresh staging qualification still requires
+the native managed identity and email ports, a managed reminder handler, and
+headless certification.
 
 | Binding | Contract |
 | --- | --- |
@@ -24,7 +24,7 @@ Before changing the storage binding on an environment that already has evidence,
 verify that the managed bucket contains its existing `harborstep/` objects with
 the same keys. Attachment records do not carry bucket names.
 
-Apply [the migration](../db/001_harborstep.sql) using the operator's database migration role. Give the runtime role SELECT on `harborstep_leads` and SELECT/UPDATE on `harborstep_workspace`. The app stores one team per deployment. Register each internal lead by inserting their verified, lowercase test address and display name in `harborstep_leads`. Lead role changes take effect on the next app request. Contacts join by redeeming a seven-day invitation bound to the recipient's managed identity. Use the issuer's account recovery and verification flows for lost access. Operators handle removal of a contact's active membership when required.
+The template initializer applies [the migration](../db/001_harborstep.sql) using the provisioned initializer database role. That role needs schema creation and seed write access. Give the runtime role SELECT on `harborstep_leads` and SELECT/UPDATE on `harborstep_workspace`. The app stores one team per deployment. Register each internal lead by inserting their verified, lowercase test address and display name in `harborstep_leads`. Lead role changes take effect on the next app request. Contacts join by redeeming a seven-day invitation bound to the recipient's managed identity. Use the issuer's account recovery and verification flows for lost access. Operators handle removal of a contact's active membership when required.
 
 Start scheduled checks throughout the day to drain invitations and due or overdue reminders. The app deduplicates reminders by environment database, UTC date, project, task and current owner. Before attempting delivery it skips obsolete assignments and completed work. The endpoint returns a retryable response when send failures or more queued deliveries remain. A reminder retries with its original provider key and payload for up to 23 hours from its first handoff attempt. Until acceptance is confirmed, the affected task cannot be reassigned and no new reminder key is issued for that recipient and task. A handoff still unconfirmed after the retry window requires provider reconciliation before reassignment can resume. A lead can send a fresh invitation if earlier delivery expires. Preview/staging qualification requires actual inbox delivery and correct links, including the identity provider's verification or recovery mail if used.
 
@@ -60,10 +60,10 @@ Evidence bytes go to storage by opaque object key. The app checks project member
 
 ## Synthetic first use
 
-On an empty workspace, **Load fictional pilot** creates a reusable plan and onboarding projects for Cedar Tools and Vale Studio. It does not create identities or send mail. Use controlled OIDC accounts and inboxes for tests that send invitations and reminders. Use an empty database without loading the pilot for the staging probe.
+On an empty workspace, **Load fictional pilot** creates a reusable plan and onboarding projects for Cedar Tools and Vale Studio. It does not create identities or send mail. Use controlled OIDC accounts and inboxes for tests that send invitations and reminders. Start the staging probe with the template-initialized plan and zero projects.
 
-For template seed verification, run `node .neander/seed.mjs --initialize` against
-the freshly migrated database. This seeds only the reusable pilot plan. It
+For template seed verification, run `node .neander/seed.mjs --initialize` with
+the isolated initializer database binding. It applies the schema and seeds the reusable pilot plan. It
 creates no login, lead, project, invitation or mail. Rerunning the seed preserves
 saved edits and deletions.
 

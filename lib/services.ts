@@ -29,7 +29,7 @@ export function integration<T>(url: string | URL, options: RequestInit = {}) {
     });
 }
 
-async function sql(query: string, params: unknown[] = []) {
+export async function sql(query: string, params: unknown[] = []) {
   const connection = setting('DATABASE_URL');
   const database = new URL(connection);
   if (database.protocol !== 'postgresql:' || !database.hostname.endsWith('.neon.tech')) {

@@ -8,11 +8,12 @@ The starter provenance is recorded in [starter-provenance.json](starter-provenan
 
 | Journey or check | Expected observation | Local | Managed preview | Staging Publish |
 | --- | --- | --- | --- | --- |
-| Fresh managed entry | Lead signs in with verified identity into an empty migrated workspace | Unverified | Unverified | Unverified |
+| Fresh managed entry | Lead signs in with verified identity into a migrated workspace containing exactly the fictional reusable plan and no projects | Unverified | Unverified | Unverified |
 | Plans, milestones, dependencies and deadlines | Save and launch a reusable plan, reopen persisted work, and find an overdue task | Unverified | Unverified | Unverified |
 | `go-live`, lead and Cedar Tools contact | Receive and redeem a private invitation, complete the blocker as the current customer owner, finish dependent work as lead, mark go-live and reopen it | Unverified | Unverified | Unverified |
 | `portal-privacy`, Cedar Tools and Vale Studio contacts | Reopen assigned customer work, deny other projects and internal evidence on page and direct API/download links | Unverified | Unverified | Unverified |
 | Task comments and evidence | Save and reopen a contact comment and shared file through the managed database and private bucket | Unverified | Unverified | Unverified |
+| Same-revision restart | Sign in again after a supported restart and compare the saved comment, file record and download bytes. Check signed-out and cross-contact access. | Unverified | Unverified | Unverified |
 | Reminder reassignment | Scheduled job sends to the current owner, and delivered link returns to the correct environment and task | Unverified | Unverified | Unverified |
 | Unverified or mismatched identity, expired invitation and reuse | Reject an unverified account, deny a mismatched recipient or subject, and restrict expired or reused links | Unverified | Unverified | Unverified |
 | Email inventory and rendering | Review Harborstep invitation and reminder HTML/plain text, sender, link destination and phone rendering. Identify and exercise applicable OIDC verification or recovery emails. | Unverified | Unverified | Unverified |
@@ -28,7 +29,7 @@ Local readiness is **incomplete**. Managed preview and staging Publish readiness
 
 ## Probe handoff
 
-In each environment, start with the applied migration, a registered controlled lead, separate controlled Cedar and Vale inboxes, and the operator-verified deployment SHA. Isolate the three scheduler invocations on one UTC day so no other tick picks up the probe's tasks. The probe needs a staging provider control that can temporarily reject one reminder before acceptance while leaving other sends intact. If that control is unavailable, the retry journey remains unverified. With the pinned Node and Chromium installed, set these probe inputs and run `pnpm probe:staging`.
+In each environment, start from the template initializer with a registered controlled lead, separate controlled Cedar and Vale inboxes, and the operator-verified deployment SHA. The initializer creates one fictional reusable plan and zero projects. Isolate automatic scheduler ticks before beginning the probe and run the three controlled invocations on the same UTC day. The retry journey requires a staging provider control that can temporarily reject one reminder before acceptance while leaving other sends intact. With the pinned Node and Chromium installed, set these probe inputs and run `pnpm probe:staging`.
 
 | Input | Value |
 | --- | --- |
@@ -38,7 +39,9 @@ In each environment, start with the applied migration, a registered controlled l
 | `HARBORSTEP_PROBE_ORIGIN` | Environment HTTPS origin |
 | `HARBORSTEP_PROBE_CEDAR_EMAIL`, `HARBORSTEP_PROBE_VALE_EMAIL` | Controlled contact addresses |
 
-The probe opens separate browser sessions. Operators complete ordinary managed sign-in, open real delivered invitation and reminder links in the correct probe browser, and trigger or observe the managed schedule. The probe uses browser/API checks for the seeded journey, including persisted completion, attachment isolation and phone page fit. It writes synthetic run ID, declared source, origin, results and gaps as JSON. It requires a fresh store and creates run-prefixed records. Retain safe evidence with the PR. Invitation URLs, browser storage state, inbox data and credentials stay with operators. Record each skipped or interrupted journey as unverified and include a safe explanation and the next check. The probe's mail observations combine operator-confirmed inbox delivery with executable link and behavior checks.
+The probe opens separate browser sessions. Operators complete ordinary managed sign-in, open real delivered invitation and reminder links in the correct probe browser, and trigger or observe the managed schedule. During the restart phase, use the deployment's supported runtime restart with the same revision, image and service bindings. Record the operation and deployment identity under a sanitized evidence ID. A fresh signed-out browser checks the entry screen and download denial. Fresh contact sessions then check the saved comment, file metadata and exact private bytes, plus download denial for the other contact.
+
+The probe checks the seeded baseline before creating run-prefixed records. It writes the run ID, declared source, origin, results and evidence IDs as JSON. Retain safe evidence with the PR. Invitation URLs, browser storage state, inbox data and credentials stay with operators. Record each skipped or interrupted journey as unverified and include a safe explanation and the next check. The probe's mail observations combine operator-confirmed inbox delivery with executable link and behavior checks.
 
 ### Email checklist for each environment
 
@@ -58,9 +61,17 @@ evidence IDs for the first invitation, numbered replacement, reminder, identity
 inventory and each identity message kind. Record sign-in, verification and
 recovery as sending mail or sending none, plus any additional configured kinds.
 Record each width separately for messages that send mail. The probe also requires
-evidence for the first managed tick, retry and repeated tick. It checks cumulative
-delivery counts by task and recipient and opens both actual reminder links.
+evidence for the first managed tick, retry and repeated tick. It checks that the
+already-open Overdue view shows both new owners, counts both tasks against both
+inboxes for each tick, and opens both actual reminder links.
 The Cedar probe waits for delivery of the first invitation, issues update 1,
 checks rejection of the superseded link, then redeems the replacement from the
 same signed-in contact session. The probe reports redemption separately from
 email-client and sender evidence.
+
+For the separate Vale expiry check, retain the first delivered invitation and
+verify that its stored deadline has passed before issuing any replacement. In a
+disposable environment, the operator may move only this unredeemed invitation's
+stored deadline into the past. Record the setup under a sanitized evidence ID.
+The intended signed-in contact must get a 410 and recovery instructions, then
+be able to accept the delivered update 1 in the same session.

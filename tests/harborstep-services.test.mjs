@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { change, deliver, invitationDelivery, saveEvidence } from '../lib/services.ts';
 import { beginLogin, finishLogin, loginCallbackCookie, loginFailureTarget } from '../lib/identity.ts';
 import { apply, projectFor, queueReminders, reconcileReminder, snapshot, taskFor } from '../lib/workflow.ts';
+import { initializeTemplate } from '../.neander/seed.mjs';
 
 const appOrigin = 'https://harborstep.example.test';
 const issuer = 'https://oidc.example.test';
@@ -67,6 +69,48 @@ function mailFixture(t, workspace, { beforeSave, afterSave, send, storage } = {}
   });
   return { accepted, requests, workspace: () => state };
 }
+
+test('template initialization migrates before seeding and preserves edits on retry', async t => {
+  environment(t);
+  const migration = await readFile(new URL('../db/001_harborstep.sql', import.meta.url), 'utf8');
+  let workspace;
+  let revision = 0;
+  const operations = [];
+  let migrationAvailable = false;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(url, 'https://api.neon.tech/sql');
+    const { query, params } = JSON.parse(options.body);
+    if (query === migration) {
+      operations.push('migrate');
+      if (!migrationAvailable) return new Response(null, { status: 503 });
+      workspace ??= { plans: [], projects: [], invites: [], mail: [] };
+      return Response.json({ rows: [] });
+    }
+    assert.ok(workspace, 'Do not access workspace tables before migration.');
+    if (query.startsWith('SELECT')) {
+      operations.push('read');
+      return Response.json({ rows: [{ revision: String(revision), data: JSON.stringify(workspace), leads: '[]' }] });
+    }
+    assert.match(query, /^UPDATE harborstep_workspace\b/);
+    operations.push('seed');
+    assert.equal(params[1], String(revision));
+    workspace = JSON.parse(params[0]);
+    revision++;
+    return Response.json({ rows: [{ id: '1' }] });
+  });
+
+  await assert.rejects(initializeTemplate(), { status: 502 });
+  assert.deepEqual(operations, ['migrate']);
+  migrationAvailable = true;
+  await initializeTemplate();
+  assert.deepEqual(operations.slice(1), ['migrate', 'read', 'seed']);
+  assert.deepEqual(workspace.plans.map(plan => plan.name), ['Pilot onboarding']);
+  assert.deepEqual([workspace.projects, workspace.invites, workspace.mail], [[], [], []]);
+  workspace.plans[0].name = 'Saved edit';
+  const edited = structuredClone(workspace);
+  await initializeTemplate();
+  assert.deepEqual(workspace, edited);
+});
 
 test('an accepted reminder retries the identical provider body after a failed sent write and a rename', async t => {
   const state = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
@@ -185,6 +229,39 @@ test('outbound payloads match HTML and text destinations and escape project cont
     assert.ok(text.includes(name));
     assert.match(html.replaceAll('<wbr>', ''), /Cèdre 契約 &lt;img src=x&gt; &amp; 界/);
   }
+});
+
+test('an expired delivered invitation gets a numbered replacement with matching HTML and text links', async t => {
+  const fixture = mailFixture(t, { plans: [], projects: [structuredClone(project)], invites: [], mail: [] });
+  const recipient = { email: 'new@example.test', name: 'New contact', subject: 'new', lead: false };
+  const start = new Date();
+  const first = await change(state => apply(state, lead, {
+    action: 'invite', project: 'project', email: recipient.email,
+  }, [lead], start));
+  const firstToken = fixture.workspace().mail[0].token;
+  assert.equal(await invitationDelivery(first), 'accepted');
+  const afterExpiry = new Date(start.getTime() + 7 * 86_400_000 + 1);
+  assert.throws(() => apply(fixture.workspace(), recipient, { action: 'redeem', token: firstToken }, [lead], afterExpiry),
+    { status: 410 });
+  await change(state => { state.invites[0].expires = new Date(start.getTime() - 1).toISOString(); });
+
+  const replacement = await change(state => apply(state, lead, {
+    action: 'invite', project: 'project', email: recipient.email,
+  }, [lead]));
+  const replacementToken = fixture.workspace().mail.find(mail => mail.id === replacement).token;
+  assert.notEqual(replacementToken, firstToken);
+  assert.equal(await invitationDelivery(replacement), 'accepted');
+  assert.equal(fixture.requests.length, 2);
+  const payload = JSON.parse(fixture.requests[1].body);
+  const destination = new URL('/', appOrigin);
+  destination.searchParams.set('invite', replacementToken);
+  assert.deepEqual(payload.to, [recipient.email]);
+  assert.equal(payload.from, 'Harborstep <mail@example.test>');
+  assert.equal(payload.subject, `Harborstep · Updated onboarding invitation 1 for ${longName}`);
+  assert.ok(payload.text.includes('Open invitation: ' + destination.href));
+  assert.ok(payload.html.includes(`href="${destination.href}">Open invitation</a>`));
+  assert.equal(await change(state => apply(state, recipient, { action: 'redeem', token: replacementToken }, [lead])),
+    'project');
 });
 
 test('reminders distinguish two projects for the same recipient while task access follows reassignment', async t => {

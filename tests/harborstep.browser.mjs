@@ -612,6 +612,43 @@ test('a slow contact upload preserves the selected file, unsent comment and uplo
   await expect(comment).toHaveValue('Unsent approval details');
 });
 
+test('retry recovers a stalled first snapshot and preserves the invitation destination', async t => {
+  const state = workspace();
+  const project = launch(state);
+  apply(state, lead, { action: 'invite', project: project.id, email: contact.email }, leads);
+  const address = origin + '/?invite=' + state.mail[0].token;
+  const release = Promise.withResolvers();
+  let retrying = false;
+  let stalled = false;
+  const page = await session(t, state, contact, { async onSnapshot() {
+    if (!retrying) {
+      stalled = true;
+      await release.promise;
+    }
+  } });
+  try {
+    await page.goto(address);
+    await expect(page.getByText('Checking your session…', { exact: true })).toBeVisible();
+    const welcome = page.getByRole('main');
+    const retry = welcome.getByRole('button', { name: 'Retry', exact: true });
+    await expect(retry).toBeVisible({ timeout: 8_000 });
+    await expect(welcome.getByRole('alert')).toHaveText('Could not check your session. Try again.');
+    assert.equal(stalled, true);
+    await page.evaluate(() => { window.__snapshotRetryDocument = true; });
+    retrying = true;
+    await retry.press('Enter');
+    const invite = page.getByRole('region', { name: 'Project invitation' });
+    await expect(invite).toBeVisible();
+    await expect(page).toHaveURL(address);
+    assert.equal(await page.evaluate(() => window.__snapshotRetryDocument), true);
+    await invite.getByRole('button', { name: 'Accept invitation', exact: true }).click();
+    await expect(page).toHaveURL(origin + '/?project=' + project.id);
+    await expect(page.getByRole('heading', { name: project.name, exact: true })).toBeVisible();
+  } finally {
+    release.resolve();
+  }
+});
+
 test('a committed upload clears saving after its snapshot stalls and restores the draft through polling', async t => {
   const state = workspace();
   const project = launch(state);
@@ -638,9 +675,11 @@ test('a committed upload clears saving after its snapshot stalls and restores th
     failSnapshot: () => outage,
   });
   try {
-    await page.goto(origin + '/?project=' + project.id + '&task=' + task.id);
+    const address = origin + '/?project=' + project.id + '&task=' + task.id;
+    await page.goto(address);
     const comment = page.getByRole('textbox', { name: 'Comment', exact: true });
     await comment.fill('Unsent approval details');
+    await page.evaluate(() => { window.__postSaveDocument = true; });
     await page.getByLabel('Evidence file').setInputFiles({ name: 'approval.txt', mimeType: 'text/plain', buffer: Buffer.from('yes') });
     await page.getByRole('button', { name: 'Upload evidence', exact: true }).click();
     await expect(page.getByText('Evidence uploaded.', { exact: true })).toBeVisible();
@@ -655,6 +694,8 @@ test('a committed upload clears saving after its snapshot stalls and restores th
     await expect(comment).toHaveValue('Unsent approval details');
     await expect(page.getByRole('button', { name: 'Post comment', exact: true })).toBeEnabled();
     await expect(page.getByText('Refreshing your workspace…')).toHaveCount(0);
+    await expect(page).toHaveURL(address);
+    assert.equal(await page.evaluate(() => window.__postSaveDocument), true);
     assert.equal(uploads, 1);
     assert.equal(task.files.length, 1);
   } finally {
@@ -679,9 +720,11 @@ test('milestone rows show distinct assignees and unassigned work at desktop and 
   const rows = page.getByRole('region', { name: 'Milestones and tasks' });
   for (const width of [1440, 375]) {
     await page.setViewportSize({ width, height: 812 });
+    await expect(rows.getByRole('heading', { name: milestone, exact: true })).toBeVisible();
     for (const [index, task] of [approval, review].entries()) {
-      await expect(rows.getByRole('button', { name: new RegExp(task.title) }))
-        .toContainText(`Assigned to ${names[index]} (${people[index].email})`);
+      const row = rows.getByRole('button', { name: new RegExp(task.title) });
+      await expect(row.getByText(`${names[index]} (${people[index].email})`, { exact: true })).toBeVisible();
+      await expect(row).toContainText(`Assigned to ${names[index]} (${people[index].email})`);
     }
     await expect(rows.getByRole('button', { name: /Collect evidence/ })).toContainText('Unassigned');
     assert.equal(await rows.evaluate(region => region.scrollWidth <= region.clientWidth), true);

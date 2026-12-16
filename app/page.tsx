@@ -415,6 +415,7 @@ export default function Home() {
   const [expiredSnapshot, setExpiredSnapshot] = useState<Data | null>(null);
   const [view, setView] = useState(home);
   const [session, setSession] = useState<'loading' | 'out' | 'in' | 'error'>('loading');
+  const [snapshotAttempt, setSnapshotAttempt] = useState(0);
   const [status, setStatus] = useState('');
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
@@ -447,25 +448,28 @@ export default function Home() {
   }, [data]);
 
   useEffect(() => {
-    let active = true;
+    const controller = new AbortController();
     function sync() {
       setView(locationView());
       setFailedSignIn(new URLSearchParams(window.location.search).get('signin') === 'failed');
     }
     window.addEventListener('popstate', sync);
-    request<Data>().then(result => {
-      if (!active) return;
+    readSnapshot(controller.signal).then(result => {
+      if (controller.signal.aborted) return;
       sync();
       setData(result);
       setSession('in');
     }).catch((failure: unknown) => {
-      if (!active) return;
+      if (controller.signal.aborted) return;
       sync();
       setSession(message(failure) === 'signed-out' ? 'out' : 'error');
-      if (message(failure) !== 'signed-out') setError(message(failure));
+      if (message(failure) !== 'signed-out') setError('Could not check your session. Try again.');
     });
-    return () => { active = false; window.removeEventListener('popstate', sync); };
-  }, []);
+    return () => {
+      controller.abort();
+      window.removeEventListener('popstate', sync);
+    };
+  }, [snapshotAttempt]);
 
   useEffect(() => {
     if (session !== 'in' || pending) return;
@@ -615,7 +619,11 @@ export default function Home() {
         {error && <p className="notice danger" role="alert">{error}</p>}
         {(session === 'out' || failedSignIn) && <a className="button primary" href={query.size ? loginLink + '&switch=1' : loginLink}>Sign in to Harborstep</a>}
         {session === 'loading' && <p role="status">Checking your session…</p>}
-        {session === 'error' && <button onClick={() => window.location.reload()}>Retry</button>}
+        {session === 'error' && <button onClick={() => {
+          setError('');
+          setSession('loading');
+          setSnapshotAttempt(attempt => attempt + 1);
+        }}>Retry</button>}
       </section>
     </main>;
   }
