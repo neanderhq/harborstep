@@ -41,6 +41,11 @@ async function request<T>(path = '', options?: RequestInit): Promise<T> {
   return result;
 }
 
+function readSnapshot(signal?: AbortSignal) {
+  const deadline = AbortSignal.timeout(refreshInterval);
+  return request<Data>('', { signal: signal ? AbortSignal.any([signal, deadline]) : deadline });
+}
+
 function Icon({ name }: { name: string }) {
   const paths: Record<string, ReactNode> = {
     logo: <><path d="M12 3v15m-4-8H5a3 3 0 0 0 3 3h8a3 3 0 0 0 3-3h-3"/><circle cx="12" cy="5" r="2"/><path d="M4 16c1 4 4 5 8 5s7-1 8-5"/></>,
@@ -374,8 +379,16 @@ function ProjectDetail({ project, taskId, data, run, upload, pending, open, focu
         <h3>{milestone}</h3>
         {project.tasks.filter(task => task.milestone === milestone).map(task => {
           const status = taskStatus(task, data.today);
+          const name = task.owner === 'lead'
+            ? data.leads.find(lead => lead.email === task.assignee)?.name
+            : project.contactNames[task.assignee];
           return <button className="record" key={task.id} aria-current={task.id === taskId ? 'true' : undefined} onClick={() => open(project.id, task.id)}>
-            <span className="record-main"><strong>{task.title}</strong><small>{displayDate(task.due)}{data.actor.lead && ' · ' + (task.owner === 'lead' ? 'Internal' : 'Customer')}</small></span>
+            <span className="record-main"><strong>{task.title}</strong>
+              <small>{displayDate(task.due)}{data.actor.lead && ' · ' + (task.owner === 'lead' ? 'Internal' : 'Customer')}</small>
+              {data.actor.lead && <small>{task.assignee ? <>Assigned to <span className="record-assignee">
+                {name && name !== task.assignee ? `${name} (${task.assignee})` : task.assignee}
+              </span></> : 'Unassigned'}</small>}
+            </span>
             <Badge kind={status.kind}>{status.label}</Badge><Icon name="arrow" />
           </button>;
         })}
@@ -405,6 +418,7 @@ export default function Home() {
   const [status, setStatus] = useState('');
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
+  const [refreshAfterSave, setRefreshAfterSave] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
   const [mobile, setMobile] = useState(false);
   const [failedSignIn, setFailedSignIn] = useState(false);
@@ -461,10 +475,11 @@ export default function Home() {
       if (refreshing || document.hidden) return;
       refreshing = true;
       try {
-        const result = await request<Data>('', {
-          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(refreshInterval)]),
-        });
-        if (!controller.signal.aborted) setData(result);
+        const result = await readSnapshot(controller.signal);
+        if (!controller.signal.aborted) {
+          setData(result);
+          setRefreshAfterSave(false);
+        }
       } catch (failure) {
         if (controller.signal.aborted) return;
         if (message(failure) === 'signed-out') {
@@ -476,7 +491,7 @@ export default function Home() {
       }
     }
     void refresh();
-    const interval = watchWorkspace ? window.setInterval(refresh, refreshInterval) : undefined;
+    const interval = watchWorkspace || refreshAfterSave ? window.setInterval(refresh, refreshInterval) : undefined;
     window.addEventListener('focus', refresh);
     document.addEventListener('visibilitychange', refresh);
     return () => {
@@ -485,7 +500,7 @@ export default function Home() {
       window.removeEventListener('focus', refresh);
       document.removeEventListener('visibilitychange', refresh);
     };
-  }, [session, view, pending, watchWorkspace]);
+  }, [session, view, pending, watchWorkspace, refreshAfterSave]);
 
   useEffect(() => {
     if (mobile) workspaceNav.current?.focus();
@@ -520,6 +535,20 @@ export default function Home() {
     }
   }
 
+  async function refreshSavedSnapshot() {
+    try {
+      setData(await readSnapshot());
+      setRefreshAfterSave(false);
+    } catch (failure) {
+      if (message(failure) === 'signed-out') {
+        setData(null);
+        setSession('out');
+      } else {
+        setRefreshAfterSave(true);
+      }
+    }
+  }
+
   const run: Run = payload => update(async () => {
     let response: { result?: string; delivery?: string };
     try {
@@ -540,11 +569,7 @@ export default function Home() {
       'Invitation saved for scheduled delivery.' : response.delivery === 'expired' ?
         'Delivery could not be confirmed. Use Resend invitation to send a new link.' : response.delivery === 'superseded' ?
         'This invitation was replaced. Ask the contact to use the latest invitation.' : 'Saved.');
-    try {
-      setData(await request<Data>());
-    } catch {
-      setError('Your change was saved. Reload the page to refresh your view.');
-    }
+    await refreshSavedSnapshot();
   });
 
   const upload = (project: string, task: string, file: File, visibility: string, key: string) => update(async () => {
@@ -554,11 +579,7 @@ export default function Home() {
       headers: { 'X-Evidence-Name': encodeURIComponent(file.name), 'X-Evidence-Visibility': visibility, 'X-Evidence-Key': key },
     });
     setStatus('Evidence uploaded.');
-    try {
-      setData(await request<Data>());
-    } catch {
-      setError('Your evidence was saved. Reload the page to refresh your view.');
-    }
+    await refreshSavedSnapshot();
   });
 
   function open(project: string, task = '') { navigate({ ...home, project, task }); }
@@ -633,7 +654,8 @@ export default function Home() {
         </details>
       </header>
       <main id="content" className="content" aria-busy={pending}>
-        <div aria-live="polite">{pending && <p className="feedback">Saving…</p>}{status && <p className="feedback">{status}</p>}</div>
+        <div aria-live="polite">{pending && !status && <p className="feedback">Saving…</p>}{status && <p className="feedback">{status}</p>}
+          {refreshAfterSave && <p className="feedback">Refreshing your workspace…</p>}</div>
         {error && <p className="notice danger" role="alert">{error}</p>}
         {signInFeedback}
         {failedSignIn && <p className="feedback"><a href={loginLink}>Retry sign-in</a></p>}

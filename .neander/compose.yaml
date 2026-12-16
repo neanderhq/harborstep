@@ -11,21 +11,31 @@ secrets:
   neander_environment:
     file: /run/neander/secrets/neander_environment
 x-neander:
+  contract_version: 2
+  managed_services:
+    web: [storage]
   ingress:
     service: web
     port: 8080
     root_probe: /
   environment:
-    - HARBORSTEP_ORIGIN
-    - DATABASE_URL
-    - HARBORSTEP_OIDC_ISSUER
-    - HARBORSTEP_OIDC_CLIENT_ID
-    - HARBORSTEP_OIDC_CLIENT_SECRET
-    - HARBORSTEP_SESSION_SECRET
-    - HARBORSTEP_EVIDENCE_BUCKET
-    - RESEND_API_KEY
-    - HARBORSTEP_MAIL_FROM
-    - HARBORSTEP_SCHEDULER_SECRET
+    - service: web
+      name: DATABASE_URL
+      required: true
+      source: provisioned
+      provider: Neon
+    - service: web
+      name: HARBORSTEP_ORIGIN
+      required: true
+      source: provisioned
+      provider: Neander
+      binding: public_origin
+    - service: web
+      name: HARBORSTEP_SESSION_SECRET
+      required: true
+      source: generated
+      provider: null
+      generator: opaque-random
   probes:
     - path: /api/health
       success_status_range: 2xx

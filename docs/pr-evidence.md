@@ -2,7 +2,7 @@
 
 Reviewed scope is Harborstep issue #90. The app identity and scenario names come from the supplied brief. OnRamp is the behavioral benchmark. The supplied evidence register has zero findings, and the open reference question `reference-flow` still covers `go-live` and `portal-privacy`. A dated public demo or public docs can clarify the benchmark behavior. Reference coverage does not grade the implementation.
 
-## Acceptance at this working tree
+## Prior acceptance observations
 
 The starter provenance is recorded in [starter-provenance.json](starter-provenance.json). A committed app SHA and managed deployment source mapping are pending operator verification. The runtime and test source fingerprint is `3a5731dea52eae155e6040de5114badf2fc2c9afc7d44786c6d7ca75da9fdd7c` (SHA-256 of the sorted content-hash manifest for app, library, migration, runtime configuration, scripts and tests).
 
@@ -28,13 +28,13 @@ Local readiness is **incomplete**. Managed preview and staging Publish readiness
 
 ## Probe handoff
 
-In each environment, start with the applied migration, a registered controlled lead, separate controlled Cedar and Vale inboxes, and the operator-verified deployment SHA. Use an isolated scheduler run for the reassignment check so earlier scheduled deliveries are distinguishable. With the pinned Node and Chromium installed, set these probe inputs and run `pnpm probe:staging`.
+In each environment, start with the applied migration, a registered controlled lead, separate controlled Cedar and Vale inboxes, and the operator-verified deployment SHA. Isolate the three scheduler invocations on one UTC day so no other tick picks up the probe's tasks. The probe needs a staging provider control that can temporarily reject one reminder before acceptance while leaving other sends intact. If that control is unavailable, the retry journey remains unverified. With the pinned Node and Chromium installed, set these probe inputs and run `pnpm probe:staging`.
 
 | Input | Value |
 | --- | --- |
 | `HARBORSTEP_PROBE_ENVIRONMENT` | `managed-preview` or `staging-publish` |
 | `HARBORSTEP_PROBE_SOURCE` | Operator-confirmed 40-character deployed app SHA |
-| `HARBORSTEP_PROBE_SOURCE_EVIDENCE` | Safe deployment record reference tying the origin to that SHA |
+| `HARBORSTEP_PROBE_SOURCE_EVIDENCE` | Sanitized deployment record ID tying the origin to that SHA, using letters, digits, dots, underscores or hyphens |
 | `HARBORSTEP_PROBE_ORIGIN` | Environment HTTPS origin |
 | `HARBORSTEP_PROBE_CEDAR_EMAIL`, `HARBORSTEP_PROBE_VALE_EMAIL` | Controlled contact addresses |
 
@@ -53,10 +53,13 @@ that HTML and plain text use equivalent absolute action URLs for that environmen
 Review actual email-client rendering at 375 and 640 pixels with images disabled.
 Use long, Unicode and HTML-like fictional content where the sender accepts user
 content. Record the client, width, wrapping, link label, focus and touch target.
-Keep private links and inbox contents out of the PR. The probe records sanitized
-evidence IDs supplied by the operator, with separate entries for the first
-invitation, numbered replacement, reminder, identity inventory, and each
-applicable identity message. A missing record stays unverified.
+Keep private links and inbox contents out of the PR. The probe requires sanitized
+evidence IDs for the first invitation, numbered replacement, reminder, identity
+inventory and each identity message kind. Record sign-in, verification and
+recovery as sending mail or sending none, plus any additional configured kinds.
+Record each width separately for messages that send mail. The probe also requires
+evidence for the first managed tick, retry and repeated tick. It checks cumulative
+delivery counts by task and recipient and opens both actual reminder links.
 The Cedar probe waits for delivery of the first invitation, issues update 1,
 checks rejection of the superseded link, then redeems the replacement from the
 same signed-in contact session. The probe reports redemption separately from

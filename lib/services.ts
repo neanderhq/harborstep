@@ -243,7 +243,7 @@ async function storageHeaders() {
 }
 
 async function uploadObject(key: string, bytes: Uint8Array<ArrayBuffer>, contentHash: string) {
-  const bucket = encodeURIComponent(setting('HARBORSTEP_EVIDENCE_BUCKET'));
+  const bucket = encodeURIComponent(setting('NEANDER_STORAGE_BUCKET'));
   const url = new URL(`https://storage.googleapis.com/upload/storage/v1/b/${bucket}/o`);
   url.search = new URLSearchParams({ uploadType: 'media', name: key, ifGenerationMatch: '0' }).toString();
   const response = await fetch(url, {
@@ -294,7 +294,7 @@ export async function saveEvidence(
 }
 
 export async function readObject(key: string) {
-  const bucket = encodeURIComponent(setting('HARBORSTEP_EVIDENCE_BUCKET'));
+  const bucket = encodeURIComponent(setting('NEANDER_STORAGE_BUCKET'));
   const response = await fetch(`https://storage.googleapis.com/storage/v1/b/${bucket}/o/${encodeURIComponent(key)}?alt=media`,
     { headers: await storageHeaders(), cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(12_000) });
   if (!response.ok || !response.body) throw new AppError(502, 'Evidence storage is temporarily unavailable.');

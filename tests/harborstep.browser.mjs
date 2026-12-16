@@ -46,7 +46,7 @@ function launch(state) {
   return state.projects[0];
 }
 
-async function session(t, state, actor, { phone = false, loseLaunch = false, loseInvite = false, loseUpload = false, loseAction, failSnapshot, onUpload } = {}) {
+async function session(t, state, actor, { phone = false, loseLaunch = false, loseInvite = false, loseUpload = false, loseAction, failSnapshot, onSnapshot, onUpload } = {}) {
   const context = await browser.newContext({
     viewport: phone ? { width: 375, height: 812 } : { width: 1440, height: 900 },
   });
@@ -83,6 +83,7 @@ async function session(t, state, actor, { phone = false, loseLaunch = false, los
         return await route.fulfill({ status: 201, json: { id } });
       }
       if (request.method() === 'GET') {
+        await onSnapshot?.();
         if (failSnapshot?.()) return await route.fulfill({ status: 503, json: { error: 'Temporarily unavailable' } });
         return await route.fulfill({ json: snapshot(state, actor, leads) });
       }
@@ -609,6 +610,83 @@ test('a slow contact upload preserves the selected file, unsent comment and uplo
   assert.equal(keys.length, 2);
   assert.equal(keys[0], keys[1]);
   await expect(comment).toHaveValue('Unsent approval details');
+});
+
+test('a committed upload clears saving after its snapshot stalls and restores the draft through polling', async t => {
+  const state = workspace();
+  const project = launch(state);
+  const [task] = project.tasks;
+  apply(state, lead, { action: 'invite', project: project.id, email: contact.email }, leads);
+  apply(state, contact, { action: 'redeem', token: state.mail[0].token }, leads);
+  const release = Promise.withResolvers();
+  let stallNextRead = false;
+  let stalledReads = 0;
+  let outage = false;
+  let uploads = 0;
+  const page = await session(t, state, contact, {
+    onUpload() {
+      uploads++;
+      outage = true;
+      stallNextRead = true;
+    },
+    async onSnapshot() {
+      if (!stallNextRead) return;
+      stallNextRead = false;
+      stalledReads++;
+      await release.promise;
+    },
+    failSnapshot: () => outage,
+  });
+  try {
+    await page.goto(origin + '/?project=' + project.id + '&task=' + task.id);
+    const comment = page.getByRole('textbox', { name: 'Comment', exact: true });
+    await comment.fill('Unsent approval details');
+    await page.getByLabel('Evidence file').setInputFiles({ name: 'approval.txt', mimeType: 'text/plain', buffer: Buffer.from('yes') });
+    await page.getByRole('button', { name: 'Upload evidence', exact: true }).click();
+    await expect(page.getByText('Evidence uploaded.', { exact: true })).toBeVisible();
+    await expect.poll(() => stalledReads).toBe(1);
+    assert.equal(task.files.length, 1);
+    await expect(page.getByRole('main')).toHaveAttribute('aria-busy', 'false', { timeout: 8_000 });
+    await expect(page.getByText('Refreshing your workspace…')).toBeVisible();
+    await expect(page.getByText('Your work is temporarily unavailable. Reconnecting…')).toBeVisible({ timeout: 12_000 });
+    outage = false;
+    // Keep the stalled route held so recovery can only come from another GET.
+    await expect(page.getByRole('link', { name: 'approval.txt', exact: true })).toHaveCount(1, { timeout: 8_000 });
+    await expect(comment).toHaveValue('Unsent approval details');
+    await expect(page.getByRole('button', { name: 'Post comment', exact: true })).toBeEnabled();
+    await expect(page.getByText('Refreshing your workspace…')).toHaveCount(0);
+    assert.equal(uploads, 1);
+    assert.equal(task.files.length, 1);
+  } finally {
+    release.resolve();
+  }
+});
+
+test('milestone rows show distinct assignees and unassigned work at desktop and phone widths', async t => {
+  const state = workspace();
+  const project = launch(state);
+  const [approval, review] = project.tasks;
+  const names = ['Cedar' + 'W'.repeat(100), 'Vale' + 'M'.repeat(100)];
+  const people = [contact, { ...contact, email: 'vale@example.test', subject: 'vale' }];
+  for (const [index, person] of people.entries()) {
+    apply(state, lead, { action: 'invite', project: project.id, email: person.email }, leads);
+    apply(state, { ...person, name: names[index] }, { action: 'redeem', token: state.mail.at(-1).token }, leads);
+  }
+  Object.assign(review, { owner: 'customer', assignee: people[1].email });
+  project.tasks.push({ ...approval, id: 'extra', title: 'Collect evidence', assignee: '' });
+  const page = await session(t, state, lead);
+  await page.goto(origin + '/?project=' + project.id);
+  const rows = page.getByRole('region', { name: 'Milestones and tasks' });
+  for (const width of [1440, 375]) {
+    await page.setViewportSize({ width, height: 812 });
+    for (const [index, task] of [approval, review].entries()) {
+      await expect(rows.getByRole('button', { name: new RegExp(task.title) }))
+        .toContainText(`Assigned to ${names[index]} (${people[index].email})`);
+    }
+    await expect(rows.getByRole('button', { name: /Collect evidence/ })).toContainText('Unassigned');
+    assert.equal(await rows.evaluate(region => region.scrollWidth <= region.clientWidth), true);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  }
 });
 
 test('long message captions and their actions fit at 375 and 640 pixels', async t => {

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline/promises';
 import { chromium } from '@playwright/test';
+import { evidenceId, identityInventory, verifyReminderTick } from './staging-evidence.mjs';
 
 const environment = process.env.HARBORSTEP_PROBE_ENVIRONMENT;
 const source = process.env.HARBORSTEP_PROBE_SOURCE;
@@ -10,7 +11,7 @@ const cedarEmail = process.env.HARBORSTEP_PROBE_CEDAR_EMAIL?.toLowerCase();
 const valeEmail = process.env.HARBORSTEP_PROBE_VALE_EMAIL?.toLowerCase();
 const sourceEvidence = process.env.HARBORSTEP_PROBE_SOURCE_EVIDENCE;
 if (!['managed-preview', 'staging-publish'].includes(environment) ||
-    !/^[a-f0-9]{40}$/.test(source ?? '') || !sourceEvidence || !cedarEmail || !valeEmail ||
+    !/^[a-f0-9]{40}$/.test(source ?? '') || !/^[\w.-]{1,100}$/.test(sourceEvidence ?? '') || !cedarEmail || !valeEmail ||
     cedarEmail === valeEmail || !origin?.startsWith('https://') || new URL(origin).origin !== origin ||
     !process.stdin.isTTY) {
   process.stderr.write('Set the probe environment, deployed source SHA and evidence reference, HTTPS origin, and two distinct controlled contact emails. Run interactively.\n');
@@ -28,7 +29,7 @@ const checks = {
   'replacement-invitation-redemption': 'unverified',
 };
 const emailEvidence = {};
-const emailChecklist = 'Use the PR checklist for sender, recipient context, subject, HTML/text URL parity and actual client checks at 375 and 640 pixels with images disabled.';
+const reminderEvidence = {};
 let step = 'fresh-managed-entry';
 let browser;
 const operator = createInterface({ input: process.stdin, output: process.stderr });
@@ -59,15 +60,23 @@ async function confirm(prompt) {
   assert.equal((await operator.question(prompt + ' Type yes to continue. ')).trim(), 'yes');
 }
 
-async function recordEmail(kind, description) {
-  const reference = (await operator.question(
-    `Enter a sanitized evidence record ID for ${description}, or press Enter to leave it unverified. ` +
-    emailChecklist + ' Use an ID containing only letters, digits, dots, underscores or hyphens. ',
-  )).trim();
-  if (!reference) return;
-  assert.match(reference, /^[\w.-]{1,100}$/);
-  emailEvidence[kind] = reference;
+async function recordEmail(kind, description, rendered) {
+  const prefix = `For deployment ${sourceEvidence} at ${origin}, enter a sanitized evidence record ID for `;
+  const payload = evidenceId(await operator.question(prefix + description + '. '));
+  const client = {};
+  for (const width of rendered ? [375, 640] : []) {
+    client[width] = evidenceId(await operator.question(prefix + description +
+      ` in an actual email client at ${width}px with images disabled. Check wrapping, focus, and touch targets. `));
+  }
+  emailEvidence[kind] = { payload, ...(rendered ? { client } : {}) };
   checks[kind] = 'operator-evidence-recorded';
+}
+
+async function reminderTick(phase, instructions, expected) {
+  await confirm(instructions);
+  verifyReminderTick(await operator.question('Enter the managed job HTTP status, failed attempts, and cumulative matching inbox counts ' +
+    'for Cedar task → Vale, Vale task → Cedar, and Cedar task → Cedar, in that order, separated by spaces. '), expected);
+  reminderEvidence[phase] = evidenceId(await operator.question('Enter the sanitized evidence ID for this invocation and its inbox counts. '));
 }
 
 async function contact(name, address, project, replacement = false) {
@@ -275,13 +284,27 @@ try {
     version: latestApproval.version, title: latestApproval.title, milestone: latestApproval.milestone,
     dependencies: latestApproval.dependencies, owner: 'customer', assignee: valeEmail, due: latestApproval.due });
   await get(cedarContact, `/evidence/${cedar.id}/${approval.id}/${shared}`, 404);
-  await confirm('Run the environment’s managed Scheduler job. In the Vale-for-Cedar browser, open the actual reminder for Approve checklist in ' +
-    run + ' Cedar Tools. Confirm delivery headers address the Vale account and there was no matching delivery to the former owner from this invocation.');
+  const cedarOnVale = await cli(lead, { action: 'invite', project: vale.id, email: cedarEmail });
+  assert.ok(['queued', 'accepted'].includes(cedarOnVale.delivery));
+  const otherOwner = await contact('Cedar contact for Vale Studio', cedarEmail, vale);
+  const otherTask = (await (await get(lead, '/projects/' + vale.id)).json()).tasks[0];
+  await cli(lead, { ...otherTask, action: 'edit-task', project: vale.id, task: otherTask.id,
+    assignee: cedarEmail, due: past });
+  await confirm('Confirm both task reminders have zero matching deliveries to either inbox and keep the three invocations on the same UTC date.');
+  await reminderTick('initial', 'Use the staging provider’s failure control to temporarily reject only the reminder for the Cedar task to Vale ' +
+    'before acceptance. Run the managed scheduler and wait for the unaffected Vale task reminder to reach Cedar.', [503, 1, 0, 1, 0]);
+  await reminderTick('retry', 'Restore delivery to Vale, let the managed scheduler retry, and wait for the Cedar task reminder to reach Vale.', [200, 0, 1, 1, 0]);
+  await reminderTick('repeat', 'Run the managed tick again and check both controlled inboxes for duplicate deliveries.', [200, 0, 1, 1, 0]);
+  await confirm('Open the delivered reminders in the corresponding Vale-for-Cedar and Cedar-for-Vale browsers.');
   const reminder = new URL(currentOwner.url());
   assert.equal(reminder.origin, origin);
   assert.equal(reminder.searchParams.get('project'), cedar.id);
   assert.equal(reminder.searchParams.get('task'), approval.id);
   assert.equal((await (await get(currentOwner, '/projects/' + cedar.id)).json()).tasks[0].id, approval.id);
+  const otherReminder = new URL(otherOwner.url());
+  assert.equal(otherReminder.origin, origin);
+  assert.equal(otherReminder.searchParams.get('project'), vale.id);
+  assert.equal(otherReminder.searchParams.get('task'), otherTask.id);
   checks[step] = 'passed';
 
   step = 'go-live';
@@ -312,22 +335,23 @@ try {
   checks[step] = 'passed';
 
   step = 'app-first-invitation-email';
-  await recordEmail(step, 'the first Harborstep invitation');
+  await recordEmail(step, 'the first Harborstep invitation capture with recipient context, subject and matching absolute HTML and text links', true);
   step = 'app-replacement-invitation-email';
-  await recordEmail(step, 'the numbered replacement Harborstep invitation');
+  await recordEmail(step, 'the numbered replacement Harborstep invitation capture with recipient context, subject and matching absolute HTML and text links', true);
   step = 'app-reminder-email';
-  await recordEmail(step, 'the Harborstep due-task reminder');
+  await recordEmail(step, 'the Harborstep due-task reminder capture with recipient context, subject and matching absolute HTML and text links', true);
   step = 'oidc-email-inventory';
-  await recordEmail(step, 'the configured identity message inventory and evidence for any kinds that send no mail');
-  const identityKinds = (await operator.question(
-    'Enter applicable identity message kinds as comma-separated names (including any sign-in, verification or recovery email), or press Enter to skip. ',
-  )).split(',').map(kind => kind.trim()).filter(Boolean);
-  for (const kind of new Set(identityKinds)) {
-    step = 'oidc-email-inventory';
-    assert.match(kind, /^[a-z][a-z0-9-]{0,49}$/);
+  const identityKinds = identityInventory(await operator.question(
+    'Enter all configured identity message kinds with dispositions, including sign-in, verification and recovery (for example sign-in:none,verification:mail,recovery:mail). ',
+  ));
+  await recordEmail(step, 'the configured identity message inventory', false);
+  for (const [kind, disposition] of identityKinds) {
     step = 'oidc-message-' + kind;
     checks[step] = 'unverified';
-    await recordEmail(step, 'the managed identity ' + kind + ' message');
+    const sendsMail = disposition === 'mail';
+    await recordEmail(step, sendsMail ? `the managed identity ${kind} capture or reviewed template with matching absolute HTML and text links` :
+      `the provider record confirming that ${kind} sends no mail`, sendsMail);
+    emailEvidence[step].disposition = disposition;
   }
 } catch {
   checks[step] = 'failed';
@@ -336,5 +360,5 @@ try {
 } finally {
   operator.close();
   await browser?.close();
-  console.log(JSON.stringify({ run, source, sourceEvidence, environment, origin, recordedAt: new Date().toISOString(), checks, emailEvidence }, null, 2));
+  console.log(JSON.stringify({ run, source, sourceEvidence, environment, origin, recordedAt: new Date().toISOString(), checks, emailEvidence, reminderEvidence }, null, 2));
 }

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { randomUUID } from 'node:crypto';
 import { readAction } from '../lib/request-body.ts';
-import { apply, deferMail, evidenceFor, queueReminders, currentRecipient, snapshot } from '../lib/workflow.ts';
+import { apply, deferMail, evidenceFor, queueReminders, currentRecipient, seedTemplate, snapshot } from '../lib/workflow.ts';
 
 const lead = { email: 'lead@example.test', name: 'Pilot Lead', subject: 'lead', lead: true };
 const otherLead = { email: 'owner@example.test', name: 'Current Owner', subject: 'owner', lead: true };
@@ -104,6 +104,8 @@ test('portal privacy applies to direct resources, invitation identity, and proje
   assert.deepEqual(view.projects[0].tasks[0].files.map(file => file.name), ['shared.txt']);
   assert.deepEqual(view.projects[0].tasks[0].dependencies, []);
   assert.deepEqual(view.projects[0].contacts, []);
+  assert.deepEqual(view.projects[0].contactNames, {});
+  assert.equal(snapshot(state, lead, leads).projects[0].contactNames[cedar.email], cedar.name);
   assert.deepEqual(view.leads, []);
   assert.deepEqual(view.plans, []);
   assert.equal(evidenceFor(state, cedar, cedarProject.id, approval.id, 'shared').name, 'shared.txt');
@@ -168,6 +170,26 @@ test('synthetic pilot initialization is idempotent and preserves saved changes',
   assert.deepEqual(state.projects.map(item => item.customer), ['Cedar Tools', 'Vale Studio']);
   assert.equal(state.projects[0].id, first.id);
   assert.equal(state.projects[0].tasks[0].completedAt, later.toISOString());
+});
+
+test('template initialization seeds a reusable plan once without creating identities or mail', () => {
+  const state = empty();
+  seedTemplate(state);
+  const [plan] = state.plans;
+  assert.equal(plan.name, 'Pilot onboarding');
+  assert.deepEqual(plan.tasks[2].dependencies, [plan.tasks[1].id]);
+  assert.deepEqual([state.projects, state.invites, state.mail], [[], [], []]);
+  plan.name = 'Edited plan';
+  seedTemplate(state);
+  assert.deepEqual(state.plans.map(item => [item.id, item.name]), [[plan.id, 'Edited plan']]);
+  state.plans.length = 0;
+  seedTemplate(state);
+  assert.equal(state.plans.length, 0);
+
+  const existing = fixture().state;
+  const before = structuredClone(existing);
+  seedTemplate(existing);
+  assert.deepEqual(existing, before);
 });
 
 test('replacing a pending invitation invalidates the earlier link', () => {

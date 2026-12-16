@@ -15,7 +15,8 @@ export type Task = Omit<PlanTask, 'days'> & {
 };
 export type Project = {
   id: string; name: string; customer: string; plan: string; lead: string; liveAt?: string;
-  contacts: Record<string, string>; tasks: Task[]; launchRequest?: { key: string; details: string };
+  contacts: Record<string, string>; contactNames?: Record<string, string>;
+  tasks: Task[]; launchRequest?: { key: string; details: string };
 };
 type Invite = { digest: string; project: string; email: string; expires: string; redeemed?: boolean; update?: number };
 type InviteRequest = { key: string; details: string; project: string; message: string; expires: string };
@@ -25,8 +26,12 @@ export type Mail = {
   invitationUpdate?: number; superseded?: true;
   reminderHandoff?: { key: string; expires: string };
   reminderAttemptedAt?: string;
+  reminderResolution?: { outcome: 'accepted' | 'not-accepted'; evidence: string; resolvedAt: string };
 };
-export type Workspace = { plans: StoredPlan[]; projects: Project[]; invites: Invite[]; mail: Mail[]; inviteRequests?: InviteRequest[] };
+export type Workspace = {
+  plans: StoredPlan[]; projects: Project[]; invites: Invite[]; mail: Mail[];
+  inviteRequests?: InviteRequest[]; templateSeeded?: true;
+};
 
 export function deferMail(state: Workspace, id: string) {
   const index = state.mail.findIndex(item => item.id === id && !item.sent);
@@ -49,7 +54,7 @@ const addDays = (now: Date, days: number) => new Date(now.getTime() + day * days
 // Leave time for a retry to finish inside the provider's 24-hour idempotency window.
 export const mailCutoff = (now: Date) => new Date(now.getTime() - 23 * 3_600_000).toISOString();
 export const pendingMail = (mail: Mail, cutoff: string) =>
-  !mail.sent && (mail.reminderAttemptedAt ?? mail.created) >= cutoff &&
+  !mail.sent && !mail.reminderResolution && (mail.reminderAttemptedAt ?? mail.created) >= cutoff &&
   (mail.kind !== 'reminder' || !mail.payload || mail.privateReminder === true);
 const missing = () => new AppError(404, 'This item is unavailable.');
 export const digest = (value: string) => createHash('sha256').update(value).digest('hex');
@@ -139,6 +144,7 @@ export function snapshot(state: Workspace, actor: Actor, leads: Lead[], now = ne
         ...state.invites.filter(item => item.project === project.id && !item.redeemed && item.expires > now.toISOString())
           .map(item => item.email),
       ])] : [],
+      contactNames: actor.lead ? (project.contactNames ?? {}) : {},
       failedInvitations: actor.lead ? state.mail.filter(mail =>
         mail.kind === 'invitation' && mail.project === project.id && !mail.sent &&
         mail.created < mailCutoff(now) && !Object.hasOwn(project.contacts, mail.to),
@@ -296,14 +302,45 @@ export function redeem(state: Workspace, actor: Actor, token: string, now = new 
   if (invitation.redeemed || project.contacts[actor.email]) throw missing();
   invitation.redeemed = true;
   project.contacts[actor.email] = actor.subject;
+  (project.contactNames ??= {})[actor.email] = actor.name || actor.email;
   return project.id;
 }
 
 function checkReminderHandoff(state: Workspace, project: string, task: string, now: Date) {
-  if (state.mail.some(item => item.kind === 'reminder' && !item.sent && item.project === project &&
-    item.task === task && (item.reminderAttemptedAt || (item.reminderHandoff && item.reminderHandoff.expires > now.toISOString())))) {
-    throw new AppError(409, 'A reminder is being sent or its delivery is unconfirmed. Retry the reassignment later.');
+  const unresolved = state.mail.filter(item => item.kind === 'reminder' && !item.sent && item.project === project &&
+    item.task === task && (item.reminderAttemptedAt || (item.reminderHandoff && item.reminderHandoff.expires > now.toISOString())));
+  if (unresolved.some(item => item.reminderAttemptedAt && item.reminderAttemptedAt < mailCutoff(now))) {
+    throw new AppError(409, 'Reminder delivery is unconfirmed. Ask a Harborstep operator to reconcile it before reassigning.');
   }
+  if (unresolved.length) throw new AppError(409, 'A reminder is being sent or its delivery is unconfirmed. Retry the reassignment later.');
+}
+
+export function reconcileReminder(
+  state: Workspace, mailId: string, outcome: 'accepted' | 'not-accepted',
+  evidence: string, acceptedAt?: string, now = new Date(),
+) {
+  if (!/^[\w.-]{1,100}$/.test(evidence) || !['accepted', 'not-accepted'].includes(outcome) ||
+    (outcome === 'not-accepted' && acceptedAt !== undefined)) {
+    throw new AppError(400, 'Provide a confirmed outcome and a safe provider evidence reference.');
+  }
+  const row = state.mail.find(item => item.id === mailId && item.kind === 'reminder');
+  if (!row) throw missing();
+  if (row.reminderResolution?.outcome === outcome && row.reminderResolution.evidence === evidence && row.sent === acceptedAt) return;
+  const attempted = row.reminderAttemptedAt;
+  if (row.sent || row.reminderResolution || !attempted || attempted >= mailCutoff(now) ||
+    (row.reminderHandoff && row.reminderHandoff.expires > now.toISOString())) {
+    throw new AppError(409, 'This reminder is unavailable for reconciliation.');
+  }
+  if (outcome === 'accepted') {
+    const timestamp = new Date(acceptedAt ?? '');
+    if (!Number.isFinite(timestamp.valueOf()) || acceptedAt !== timestamp.toISOString() ||
+      acceptedAt < attempted || timestamp > now) throw new AppError(400, 'Provide the confirmed UTC acceptance time.');
+    row.sent = acceptedAt;
+  }
+  row.reminderResolution = { outcome, evidence, resolvedAt: now.toISOString() };
+  delete row.payload;
+  delete row.reminderHandoff;
+  delete row.reminderAttemptedAt;
 }
 
 function editTask(state: Workspace, project: Project, task: Task, input: Record<string, unknown>, leads: Lead[], now: Date) {
@@ -331,6 +368,18 @@ function editTask(state: Workspace, project: Project, task: Task, input: Record<
   Object.assign(task, updated);
 }
 
+const pilotTasks: PlanTask[] = [
+  { id: 'prepare', title: 'Prepare kickoff', milestone: 'Kickoff', owner: 'lead', days: 0, dependencies: [] },
+  { id: 'approve', title: 'Approve launch checklist', milestone: 'Launch readiness', owner: 'customer', days: 3, dependencies: [] },
+  { id: 'access', title: 'Confirm production access', milestone: 'Launch readiness', owner: 'lead', days: 5, dependencies: ['approve'] },
+];
+
+export function seedTemplate(state: Workspace) {
+  if (state.templateSeeded || state.plans.length || state.projects.length || state.invites.length || state.mail.length) return;
+  state.plans.push({ id: id(), name: 'Pilot onboarding', tasks: structuredClone(pilotTasks), version: 0 });
+  state.templateSeeded = true;
+}
+
 export function apply(state: Workspace, actor: Actor, input: Record<string, unknown>, leads: Lead[], now = new Date()) {
   const action = input.action;
   if (action === 'redeem') return redeem(state, actor, field(input.token, 'an invitation', 64), now);
@@ -339,11 +388,7 @@ export function apply(state: Workspace, actor: Actor, input: Record<string, unkn
     if (action === 'save-plan') return savePlan(state, actor, input);
     if (action === 'launch') return launch(state, actor, input, now).id;
     if (!state.plans.length && !state.projects.length) {
-      savePlan(state, actor, { name: 'Pilot onboarding', tasks: [
-        { id: 'prepare', title: 'Prepare kickoff', milestone: 'Kickoff', owner: 'lead', days: 0, dependencies: [] },
-        { id: 'approve', title: 'Approve launch checklist', milestone: 'Launch readiness', owner: 'customer', days: 3, dependencies: [] },
-        { id: 'access', title: 'Confirm production access', milestone: 'Launch readiness', owner: 'lead', days: 5, dependencies: ['approve'] },
-      ] });
+      savePlan(state, actor, { name: 'Pilot onboarding', tasks: pilotTasks });
       for (const customer of ['Cedar Tools', 'Vale Studio']) {
         launch(state, actor, { name: customer + ' onboarding', customer, plan: state.plans[0].id }, now);
       }
@@ -403,6 +448,7 @@ export function currentRecipient(project: Project, task: Task | undefined, leads
 export function queueReminders(state: Workspace, leads: Lead[], now: Date) {
   const cutoff = addDays(now, -7).toISOString();
   state.mail = state.mail.filter(item => item.created >= cutoff || (item.sent && item.sent >= cutoff) ||
+    (item.reminderResolution && item.reminderResolution.resolvedAt >= cutoff) ||
     (item.reminderAttemptedAt && !item.sent) || (item.kind === 'invitation' && !item.sent &&
     !state.projects.some(project => project.id === item.project && Object.hasOwn(project.contacts, item.to))));
   const retryCutoff = mailCutoff(now);

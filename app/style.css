@@ -109,6 +109,7 @@ label { display: grid; min-width: 0; gap: .4rem; font-weight: 550; font-size: .8
 .record-main { display: grid; gap: .24rem; flex: 1; min-width: 0; }
 .record-main strong { font-size: .875rem; font-weight: 650; }
 .record-main small { font-size: .75rem; }
+.record-assignee { color: var(--foreground); }
 .badge { display: inline-flex; align-items: center; white-space: nowrap; border-radius: 999px; background: var(--muted); color: var(--foreground); padding: .18rem .55rem; font-size: .72rem; font-weight: 600; }
 .good { background: var(--green-surface); color: var(--green-ink); }
 .warn { background: var(--amber-surface); color: var(--amber-ink); }
