@@ -16,7 +16,14 @@ let server;
 let browser;
 
 before(async () => {
-  if (!origin) {
+  if (process.env.GALLERY === '1') {
+    const port = await freePort();
+    origin = 'http://127.0.0.1:' + port;
+    server = spawn(process.execPath, ['.next/standalone/server.js'], {
+      env: { ...process.env, PORT: String(port), HOSTNAME: '127.0.0.1' }, stdio: 'inherit',
+    });
+    await waitReady(origin, () => server.exitCode !== null);
+  } else if (!origin) {
     const port = await freePort();
     origin = 'http://127.0.0.1:' + port;
     server = spawn(process.execPath, ['node_modules/next/dist/bin/next', 'dev', '--hostname', '127.0.0.1', '--port', String(port)], {
@@ -1056,4 +1063,38 @@ test('long message captions and their actions fit at 375 and 640 pixels', async 
       if (kind === 'invitation') assert.equal(dimensions.multiline, true);
     }
   }
+});
+
+test('gallery', { skip: process.env.GALLERY !== '1' }, async t => {
+  const now = new Date('2026-03-09T10:00:00Z');
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const state = workspace();
+  for (const task of state.plans[0].tasks) task.milestone = 'Workspace setup';
+  const project = launch(state);
+  for (const [name, customer] of [['Team onboarding', 'Maple Studio'], ['Product launch', 'Coast Design']]) {
+    apply(state, lead, { action: 'launch', name, customer, plan: state.plans[0].id }, leads);
+  }
+  const page = await session(t, state, lead);
+  await page.clock.setFixedTime(now);
+  async function capture(name) {
+    await page.evaluate(() => document.fonts.ready);
+    await page.mouse.move(0, 0);
+    await page.screenshot({ path: '.neander/screenshots/' + name + '.png', animations: 'disabled' });
+  }
+  await page.goto(origin);
+  await expect(page.getByText('Maple Studio', { exact: true }).first()).toBeVisible();
+  await capture('cover');
+  await page.getByRole('button', { name: /Launch project/ }).first().click();
+  await page.getByLabel('Project name').fill('Partner onboarding');
+  await capture('workspace');
+  await page.goto(origin + '/?project=' + project.id);
+  await expect(page.getByRole('heading', { name: 'Cedar launch' })).toBeVisible();
+  await capture('project');
+  await page.goto(origin + '/?project=' + project.id + '&task=' + project.tasks[1].id);
+  await expect(page.getByText('Lead review', { exact: true }).first()).toBeVisible();
+  await capture('task');
+  await page.goto(origin + '/?view=plans');
+  await page.getByRole('button', { name: /Pilot/ }).click();
+  await expect(page.getByRole('heading', { name: 'Edit plan' })).toBeVisible();
+  await capture('plan');
 });
