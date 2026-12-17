@@ -8,6 +8,7 @@
     "node": ">=24 <25"
   },
   "scripts": {
+    "gallery": "pnpm build && TZ=UTC GALLERY=1 node --test --test-name-pattern=gallery tests/harborstep.browser.mjs",
     "dev": "next dev --hostname 127.0.0.1",
     "build": "next build && node .neander/prepare-standalone.mjs",
     "start": "node .next/standalone/server.js",

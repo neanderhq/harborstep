@@ -19,7 +19,7 @@ included:
   - PostgreSQL schema
   - Fictional reusable onboarding plan
   - Managed sign-in and private storage
-thumbnail: .neander/thumbnail.png
+thumbnail: .neander/screenshots/cover.png
 screenshots:
   - .neander/screenshots/workspace.png
   - .neander/screenshots/project.png
