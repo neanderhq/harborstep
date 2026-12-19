@@ -91,7 +91,7 @@ async function signIn(marker) {
     data: { email: inbox, code: link.searchParams.get('oobCode') }, anonymous: true,
   });
   session = response.headers.getSetCookie().find(cookie => cookie.startsWith('__Host-harborstep='))?.split(';')[0];
-  assert.ok(session, 'Establish the native publisher session');
+  assert.ok(session, 'Establish the managed publisher session');
   assert.equal((await read()).actor.lead, true, 'Bind the verified first publisher as lead');
   return id;
 }

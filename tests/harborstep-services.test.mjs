@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { registerHooks } from 'node:module';
+import { createRequire, registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -8,7 +8,6 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Pool } from 'pg';
 import { SendEmailCommand, SESv2Client } from '@aws-sdk/client-sesv2';
 import { CreateScheduleCommand, SchedulerClient } from '@aws-sdk/client-scheduler';
-import { File } from '@google-cloud/storage';
 import { change, deliver, invitationDelivery, saveEvidence } from '../lib/services.ts';
 import { destination, redeemSignInLink, sendSignInLink, session, sessionValue } from '../lib/identity.ts';
 import { readSignInLink } from '../lib/sign-in-link.ts';
@@ -17,6 +16,7 @@ import { handler } from '../lambda/reminders.mjs';
 import { apply, digest, projectFor, queueReminders, reconcileReminder, seedTemplate, snapshot, taskFor } from '../lib/workflow.ts';
 
 const appOrigin = 'https://harborstep.example.test';
+const { File } = createRequire(import.meta.url)('@google-cloud/storage');
 const identityOrigin = 'https://identitytoolkit.googleapis.com';
 const runtimeOrigin = 'https://platform.example.test';
 const publisherEndpoint = runtimeOrigin + '/cloud/auth/first-publisher';
@@ -73,6 +73,7 @@ function environment(t) {
     NEANDER_EMAIL_FROM: 'Harborstep <mail@example.test>', AWS_SES_CONFIGURATION_SET: 'harborstep-fixture',
     AWS_REGION: 'us-east-1', AWS_ACCESS_KEY_ID: 'fixture', AWS_SECRET_ACCESS_KEY: 'fictional-fixture-secret',
     AWS_SCHEDULER_GROUP: 'fixture', AWS_SCHEDULER_EXECUTION_ROLE_ARN: 'arn:aws:iam::123456789012:role/fixture',
+    NEANDER_PUBLISHED_RUNTIME_SCHEDULING: '', NEANDER_PREVIEW_SCHEDULER_SOCKET: '',
     HARBORSTEP_REMINDER_FUNCTION_ARN: 'arn:aws:lambda:us-east-1:123456789012:function:fixture',
     HARBORSTEP_SESSION_SECRET: 'fictional-local-test-key-long-enough',
     NEANDER_AUTH_PROJECT_ID: 'fixture', NEANDER_AUTH_TENANT_ID: 'fixture-tenant', NEANDER_AUTH_API_KEY: 'fixture',
@@ -95,7 +96,11 @@ function publisherMount(t, callbacks) {
   const helper = join(directory, 'publisher.cjs');
   const symbol = Symbol.for('harborstep.publisherFixture');
   globalThis[symbol] = callbacks;
-  writeFileSync(helper, `module.exports = globalThis[Symbol.for('harborstep.publisherFixture')];`);
+  writeFileSync(helper, `
+    const fixture = Symbol.for('harborstep.publisherFixture');
+    exports.requestFirstPublisher = () => globalThis[fixture].requestFirstPublisher();
+    exports.requestPreviewOwner = () => globalThis[fixture].requestPreviewOwner();
+  `);
   const hooks = registerHooks({
     resolve(specifier, context, resolve) {
       if (specifier === '/run/secrets/publisher.cjs') {
@@ -886,7 +891,7 @@ test('evidence retries preserve the create-only object across failed and committ
     return [objects.get(this.name)];
   });
   const submit = (bytes = [1, 2, 3]) => saveEvidence('project', 'task', () => lead, 'approval.txt', new Uint8Array(bytes), 'lead', 'selection');
-  await assert.rejects(submit(), /Fixture rejected the write/);
+  await assert.rejects(submit(), { status: 502 });
   await assert.rejects(submit([4, 5, 6]), { status: 409 });
   const saved = await submit();
   assert.equal(await submit(), saved);
@@ -956,6 +961,7 @@ test('first-publisher bindings fail closed and only an eligible Preview owner ca
   await assert.rejects(send(), { status: 503 });
   assert.equal(callbacks.requestFirstPublisher.mock.callCount(), 1);
   assert.equal(callbacks.requestPreviewOwner.mock.callCount(), 0);
+  assert.equal(globalThis.fetch.mock.callCount(), 0, 'Published failures never call the metadata service or fall back to Preview');
   assert.equal(mail, 0);
 
   delete process.env.NEANDER_AUTH_FIRST_PUBLISHER_URL;
@@ -1340,4 +1346,27 @@ test('managed schedule retries confirmed rejections and skips completed or reass
   assert.deepEqual([...fixture.accepted.values()].map(body => JSON.parse(body).to), [[current]]);
   assert.ok(fixture.workspace().reminderSchedule.lastRun);
   assert.equal(fixture.workspace().reminderSchedule.invocation, '10000000-0000-0000-0000-000000000003');
+});
+
+test('shared scheduling retains the platform-scoped ARN for this schedule and rejects a mismatched name', async t => {
+  const state = { plans: [], projects: [], invites: [], mail: [] };
+  const fixture = mailFixture(t, state);
+  process.env.NEANDER_PUBLISHED_RUNTIME_SCHEDULING = '1';
+  process.env.AWS_SCHEDULER_GROUP = 'neander-published-runtime';
+  const group = process.env.AWS_SCHEDULER_GROUP;
+  let arn;
+  const send = t.mock.method(SchedulerClient.prototype, 'send', async command => {
+    assert.ok(command instanceof CreateScheduleCommand);
+    assert.equal(command.input.GroupName, group);
+    assert.equal(command.input.Target.Arn, process.env.HARBORSTEP_REMINDER_FUNCTION_ARN);
+    const name = send.mock.callCount() === 0 ? 'another-schedule' : command.input.Name;
+    arn = `arn:aws:scheduler:us-east-1:123456789012:schedule/${group}/neander-${'a'.repeat(24)}-published-${digest(name).slice(0, 20)}`;
+    return { ScheduleArn: arn };
+  });
+  await assert.rejects(ensureReminderSchedule(), { status: 502 });
+  assert.equal(fixture.workspace().reminderSchedule, undefined);
+  await ensureReminderSchedule();
+  assert.equal(fixture.workspace().reminderSchedule.arn, arn);
+  await ensureReminderSchedule();
+  assert.equal(send.mock.callCount(), 2);
 });

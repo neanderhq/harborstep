@@ -1,11 +1,15 @@
 import { createHash } from 'node:crypto';
+import { createRequire } from 'node:module';
 import { Pool } from 'pg';
 import { SESv2Client, SendEmailCommand } from '@aws-sdk/client-sesv2';
-import { Storage } from '@google-cloud/storage';
+import type { Storage } from '@google-cloud/storage';
 import { AppError, currentRecipient, date, deferMail, digest, id, invitationSendFenced, invitationStatus, mailCutoff, pendingMail, projectFor, taskFor } from './workflow.ts';
 import type { Actor, Lead, Mail, Owner, Workspace } from './workflow.ts';
 
 const integrationTimeout = 12_000;
+// Use the same CommonJS SDK instance that the platform's preloader resolves.
+const require = createRequire(import.meta.url);
+const { Storage: StorageClient } = require('@google-cloud/storage') as typeof import('@google-cloud/storage');
 let pool: Pool | undefined;
 let storage: Storage | undefined;
 
@@ -237,7 +241,7 @@ export async function invitationDelivery(messageId: string) {
 
 function evidenceObject(key: string) {
   const bucket = setting('NEANDER_STORAGE_BUCKET');
-  storage ??= new Storage({ timeout: integrationTimeout, retryOptions: { autoRetry: false } });
+  storage ??= new StorageClient({ timeout: integrationTimeout, retryOptions: { autoRetry: false } });
   return storage.bucket(bucket).file(key);
 }
 

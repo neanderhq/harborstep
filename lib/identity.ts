@@ -1,6 +1,5 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
-import { createRequire } from 'node:module';
-import { isAbsolute } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { AppError, digest, email, field } from './workflow.ts';
 import { change, origin, read, setting, sql } from './services.ts';
 
@@ -8,7 +7,8 @@ export type Identity = { email: string; name: string; subject: string };
 export const sessionCookie = '__Host-harborstep';
 export const cookieOptions = { httpOnly: true, sameSite: 'lax', secure: true, path: '/' } as const;
 export const sessionSeconds = 8 * 60 * 60;
-const requireRuntime = createRequire(import.meta.url);
+// Use Node's loader for platform mounts that exist only after the image starts.
+const requireRuntime = process.getBuiltinModule('node:module').createRequire(join(process.cwd(), 'package.json'));
 
 export function equal(left: string, right: string) {
   const a = Buffer.from(left);
@@ -79,9 +79,9 @@ async function publisherEmail() {
         endpoint !== `${runtime.origin}/cloud/auth/first-publisher`) {
       throw new Error('Invalid first-publisher binding');
     }
-    // The published runtime mounts this adapter outside the standalone bundle.
-    const adapter: string = '/run/secrets/publisher.cjs';
-    const { requestFirstPublisher } = requireRuntime(adapter) as { requestFirstPublisher(): Promise<Response> };
+    const { requestFirstPublisher } = requireRuntime('/run/secrets/publisher.cjs') as {
+      requestFirstPublisher(): Promise<Response>;
+    };
     const response = await requestFirstPublisher();
     if (!response.ok) throw new Error('First-publisher lookup failed');
     const publisher = await response.json() as { email: string };
