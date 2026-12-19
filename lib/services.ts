@@ -1,11 +1,13 @@
 import { createHash } from 'node:crypto';
 import { Pool } from 'pg';
 import { SESv2Client, SendEmailCommand } from '@aws-sdk/client-sesv2';
+import { Storage } from '@google-cloud/storage';
 import { AppError, currentRecipient, date, deferMail, digest, id, invitationSendFenced, invitationStatus, mailCutoff, pendingMail, projectFor, taskFor } from './workflow.ts';
 import type { Actor, Lead, Mail, Owner, Workspace } from './workflow.ts';
 
 const integrationTimeout = 12_000;
 let pool: Pool | undefined;
+let storage: Storage | undefined;
 
 export function setting(name: string) {
   const value = process.env[name];
@@ -18,18 +20,6 @@ export function origin() {
   const url = new URL(value);
   if (url.protocol !== 'https:' || value !== url.origin) throw new AppError(503, 'Harborstep setup is incomplete.');
   return url.origin;
-}
-
-function integrationResponse(url: string | URL, options: RequestInit) {
-  return fetch(url, { ...options, cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(integrationTimeout) });
-}
-
-export function integration<T>(url: string | URL, options: RequestInit = {}) {
-  return integrationResponse(url, options)
-    .then(async response => {
-      if (!response.ok) throw new AppError(502, 'A connected service is unavailable. Try again.');
-      return await response.json() as T;
-    });
 }
 
 export async function sql(query: string, params: unknown[] = []) {
@@ -245,31 +235,24 @@ export async function invitationDelivery(messageId: string) {
   return invitationStatus(mail, new Date());
 }
 
-let storageToken: { value: string; expires: number } | undefined;
-async function storageHeaders() {
-  if (!storageToken || storageToken.expires <= Date.now()) {
-    const result = await integration<{ access_token: string; expires_in: number }>(
-      'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token',
-      { headers: { 'Metadata-Flavor': 'Google' } },
-    );
-    storageToken = { value: result.access_token, expires: Date.now() + Math.max(0, result.expires_in - 60) * 1000 };
-  }
-  return { Authorization: `Bearer ${storageToken.value}` };
+function evidenceObject(key: string) {
+  const bucket = setting('NEANDER_STORAGE_BUCKET');
+  storage ??= new Storage({ timeout: integrationTimeout, retryOptions: { autoRetry: false } });
+  return storage.bucket(bucket).file(key);
 }
 
 async function uploadObject(key: string, bytes: Uint8Array<ArrayBuffer>, contentHash: string) {
-  const bucket = encodeURIComponent(setting('NEANDER_STORAGE_BUCKET'));
-  const url = new URL(`https://storage.googleapis.com/upload/storage/v1/b/${bucket}/o`);
-  url.search = new URLSearchParams({ uploadType: 'media', name: key, ifGenerationMatch: '0' }).toString();
-  const response = await fetch(url, {
-    method: 'POST', headers: { ...await storageHeaders(), 'Content-Type': 'application/octet-stream' }, body: bytes,
-    cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(12_000),
-  });
-  if (response.status === 412) {
-    const saved = await new Response(await readObject(key)).arrayBuffer();
-    if (hashBytes(new Uint8Array(saved)) !== contentHash) throw new AppError(409, 'This upload already saved with different content. Choose the file again.');
-  } else if (!response.ok) {
-    throw new AppError(502, 'Evidence storage is temporarily unavailable.');
+  const file = evidenceObject(key);
+  try {
+    await file.save(Buffer.from(bytes), {
+      resumable: false, contentType: 'application/octet-stream', preconditionOpts: { ifGenerationMatch: 0 },
+    });
+  } catch (error) {
+    if ((error as { code?: number } | null)?.code !== 412) {
+      throw new AppError(502, 'Evidence storage is temporarily unavailable.');
+    }
+    const saved = await readObject(key);
+    if (hashBytes(saved) !== contentHash) throw new AppError(409, 'This upload already saved with different content. Choose the file again.');
   }
 }
 
@@ -309,9 +292,11 @@ export async function saveEvidence(
 }
 
 export async function readObject(key: string) {
-  const bucket = encodeURIComponent(setting('NEANDER_STORAGE_BUCKET'));
-  const response = await fetch(`https://storage.googleapis.com/storage/v1/b/${bucket}/o/${encodeURIComponent(key)}?alt=media`,
-    { headers: await storageHeaders(), cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(12_000) });
-  if (!response.ok || !response.body) throw new AppError(502, 'Evidence storage is temporarily unavailable.');
-  return response.body;
+  const file = evidenceObject(key);
+  try {
+    const [bytes] = await file.download();
+    return new Uint8Array(bytes);
+  } catch {
+    throw new AppError(502, 'Evidence storage is temporarily unavailable.');
+  }
 }

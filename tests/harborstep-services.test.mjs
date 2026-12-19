@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Pool } from 'pg';
 import { SendEmailCommand, SESv2Client } from '@aws-sdk/client-sesv2';
 import { CreateScheduleCommand, SchedulerClient } from '@aws-sdk/client-scheduler';
+import { File } from '@google-cloud/storage';
 import { change, deliver, invitationDelivery, saveEvidence } from '../lib/services.ts';
 import { destination, redeemSignInLink, sendSignInLink, session, sessionValue } from '../lib/identity.ts';
 import { readSignInLink } from '../lib/sign-in-link.ts';
@@ -14,6 +18,8 @@ import { apply, digest, projectFor, queueReminders, reconcileReminder, seedTempl
 
 const appOrigin = 'https://harborstep.example.test';
 const identityOrigin = 'https://identitytoolkit.googleapis.com';
+const runtimeOrigin = 'https://platform.example.test';
+const publisherEndpoint = runtimeOrigin + '/cloud/auth/first-publisher';
 const lead = { email: 'lead@example.test', name: 'Lead', subject: 'lead', lead: true };
 const former = 'former@example.test';
 const current = 'current@example.test';
@@ -70,6 +76,8 @@ function environment(t) {
     HARBORSTEP_REMINDER_FUNCTION_ARN: 'arn:aws:lambda:us-east-1:123456789012:function:fixture',
     HARBORSTEP_SESSION_SECRET: 'fictional-local-test-key-long-enough',
     NEANDER_AUTH_PROJECT_ID: 'fixture', NEANDER_AUTH_TENANT_ID: 'fixture-tenant', NEANDER_AUTH_API_KEY: 'fixture',
+    NEANDER_AUTH_FIRST_PUBLISHER_URL: '', NEANDER_AUTH_CREDENTIAL_MODE: '', NEANDER_PUBLISHED_RUNTIME_URL: '',
+    NEANDER_PREVIEW_ACCOUNT_LINK_HELPER: '',
     NEANDER_STORAGE_BUCKET: 'fixture',
   };
   const previous = Object.fromEntries(Object.keys(values).map(key => [key, process.env[key]]));
@@ -80,6 +88,29 @@ function environment(t) {
       else process.env[key] = value;
     }
   });
+}
+
+function publisherMount(t, callbacks) {
+  const directory = mkdtempSync(join(tmpdir(), 'harborstep-publisher-'));
+  const helper = join(directory, 'publisher.cjs');
+  const symbol = Symbol.for('harborstep.publisherFixture');
+  globalThis[symbol] = callbacks;
+  writeFileSync(helper, `module.exports = globalThis[Symbol.for('harborstep.publisherFixture')];`);
+  const hooks = registerHooks({
+    resolve(specifier, context, resolve) {
+      if (specifier === '/run/secrets/publisher.cjs') {
+        if (callbacks.unavailable) throw new Error('Fixture mount unavailable');
+        return resolve(helper, context);
+      }
+      return resolve(specifier, context);
+    },
+  });
+  t.after(() => {
+    hooks.deregister();
+    delete globalThis[symbol];
+    rmSync(directory, { recursive: true, force: true });
+  });
+  return helper;
 }
 
 function mailFixture(t, workspace, { beforeSave, afterSave, send, storage, roster = [lead] } = {}) {
@@ -829,36 +860,121 @@ test('retry after provider acceptance and a lost invite response preserves the o
   assert.equal(await change((workspace, leads) => apply(workspace, actor, { action: 'redeem', token }, leads)), 'project');
 });
 
-test('evidence retry after a committed save returns the original attachment and object', async t => {
+test('evidence retries preserve the create-only object across failed and committed database writes', async t => {
   const state = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
   const objects = new Map();
   let writes = 0;
+  let rejectWrite = true;
   const fixture = mailFixture(t, state, {
-    storage(url, options) {
-      if (url.startsWith('http://metadata.google.internal/')) return Response.json({ access_token: 'fixture', expires_in: 3600 });
-      const target = new URL(url);
-      assert.equal(target.hostname, 'storage.googleapis.com');
-      assert.equal(target.pathname, '/upload/storage/v1/b/fixture/o');
-      assert.equal(target.searchParams.get('ifGenerationMatch'), '0');
-      writes++;
-      objects.set(target.searchParams.get('name'), options.body);
-      return Response.json({});
+    beforeSave() {
+      if (!rejectWrite) return;
+      rejectWrite = false;
+      return true;
     },
   });
-  const submit = () => saveEvidence('project', 'task', () => lead, 'approval.txt', new Uint8Array([1, 2, 3]), 'customer', 'selection');
+  t.mock.method(File.prototype, 'save', async function (bytes, options) {
+    assert.equal(this.bucket.name, 'fixture');
+    assert.equal(options.preconditionOpts.ifGenerationMatch, 0);
+    assert.equal(options.resumable, false);
+    if (objects.has(this.name)) throw Object.assign(new Error('Object already exists'), { code: 412 });
+    writes++;
+    objects.set(this.name, bytes);
+  });
+  t.mock.method(File.prototype, 'download', async function () {
+    assert.equal(this.bucket.name, 'fixture');
+    assert.ok(objects.has(this.name));
+    return [objects.get(this.name)];
+  });
+  const submit = (bytes = [1, 2, 3]) => saveEvidence('project', 'task', () => lead, 'approval.txt', new Uint8Array(bytes), 'lead', 'selection');
+  await assert.rejects(submit(), /Fixture rejected the write/);
+  await assert.rejects(submit([4, 5, 6]), { status: 409 });
   const saved = await submit();
   assert.equal(await submit(), saved);
   assert.equal(writes, 1);
   assert.equal(objects.size, 1);
   assert.deepEqual(fixture.workspace().projects[0].tasks[0].files.map(item => item.id), [saved]);
+  const { call } = await workspaceRoute();
+  const path = 'evidence/project/task/' + saved;
+  assert.equal((await call(path)).status, 401);
+  assert.equal((await call(path, { actor: { email: former, subject: 'former' } })).status, 404);
+  const response = await call(path, { actor: lead });
+  assert.equal(response.status, 200);
+  assert.deepEqual([...new Uint8Array(await response.arrayBuffer())], [1, 2, 3]);
+});
+
+test('the web service declares the shared credential mode alongside its first-publisher URL', () => {
+  const recipe = readFileSync(new URL('../.neander/compose.yaml', import.meta.url), 'utf8');
+  const environment = recipe.split('\n  environment:\n').at(-1).split('\n  probes:')[0];
+  const provisioned = environment.split('\n    - service: ').filter(binding =>
+    binding.startsWith('web\n') && binding.includes('\n      source: provisioned\n') &&
+    binding.includes('\n      provider: IdentityPlatform'));
+  for (const name of ['NEANDER_AUTH_FIRST_PUBLISHER_URL', 'NEANDER_AUTH_CREDENTIAL_MODE']) {
+    assert.ok(provisioned.some(binding => binding.includes(`\n      name: ${name}\n`)), name);
+  }
+});
+
+test('first-publisher bindings fail closed and only an eligible Preview owner can request setup', async t => {
+  const publisher = 'publisher@example.test';
+  const state = { plans: [], projects: [], invites: [], mail: [] };
+  let mail = 0;
+  mailFixture(t, state, {
+    roster: [],
+    storage(address, options) {
+      assert.equal(new URL(address).origin, identityOrigin);
+      assert.equal(JSON.parse(options.body).email, publisher);
+      mail++;
+      return Response.json({});
+    },
+  });
+  const callbacks = {
+    unavailable: true,
+    requestFirstPublisher: () => Response.json({}, { status: 403 }),
+    requestPreviewOwner: () => null,
+  };
+  t.mock.method(callbacks, 'requestFirstPublisher', callbacks.requestFirstPublisher);
+  t.mock.method(callbacks, 'requestPreviewOwner', callbacks.requestPreviewOwner);
+  const preview = publisherMount(t, callbacks);
+  Object.assign(process.env, {
+    NEANDER_AUTH_FIRST_PUBLISHER_URL: publisherEndpoint,
+    NEANDER_PUBLISHED_RUNTIME_URL: runtimeOrigin,
+    NEANDER_PREVIEW_ACCOUNT_LINK_HELPER: preview,
+  });
+  delete process.env.NEANDER_AUTH_CREDENTIAL_MODE;
+  const send = (address = publisher) => sendSignInLink({ email: address }, destination(new URLSearchParams()));
+  await assert.rejects(send(), { status: 503 });
+  process.env.NEANDER_AUTH_CREDENTIAL_MODE = 'google-id-token';
+  await assert.rejects(send(), { status: 503 });
+  process.env.NEANDER_AUTH_CREDENTIAL_MODE = 'app-pass';
+  for (const endpoint of ['https://other.example.test/cloud/auth/first-publisher', runtimeOrigin + '/wrong', publisherEndpoint + '?extra=1']) {
+    process.env.NEANDER_AUTH_FIRST_PUBLISHER_URL = endpoint;
+    await assert.rejects(send(), { status: 503 });
+  }
+  process.env.NEANDER_AUTH_FIRST_PUBLISHER_URL = publisherEndpoint;
+  await assert.rejects(send(), { status: 503 });
+  assert.equal(callbacks.requestFirstPublisher.mock.callCount(), 0);
+  callbacks.unavailable = false;
+  await assert.rejects(send(), { status: 503 });
+  assert.equal(callbacks.requestFirstPublisher.mock.callCount(), 1);
+  assert.equal(callbacks.requestPreviewOwner.mock.callCount(), 0);
+  assert.equal(mail, 0);
+
+  delete process.env.NEANDER_AUTH_FIRST_PUBLISHER_URL;
+  await assert.rejects(send(), { status: 503 });
+  assert.equal(mail, 0);
+  callbacks.requestPreviewOwner = () => publisher;
+  await send('other@example.test');
+  await send();
+  assert.equal(mail, 1);
 });
 
 test('publisher claim requires a verified managed tenant account and signs a distinct subject', async t => {
   environment(t);
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-10-01T12:00:00Z') });
-  const endpoint = 'https://platform.example.test/cloud/auth/first-publisher';
-  process.env.NEANDER_AUTH_FIRST_PUBLISHER_URL = endpoint;
-  t.after(() => { delete process.env.NEANDER_AUTH_FIRST_PUBLISHER_URL; });
+  Object.assign(process.env, {
+    NEANDER_AUTH_FIRST_PUBLISHER_URL: publisherEndpoint,
+    NEANDER_AUTH_CREDENTIAL_MODE: 'app-pass',
+    NEANDER_PUBLISHED_RUNTIME_URL: runtimeOrigin,
+  });
   const publisher = 'publisher@example.test';
   const stranger = 'stranger@example.test';
   let verified = false;
@@ -868,6 +984,12 @@ test('publisher claim requires a verified managed tenant account and signs a dis
   let mail = 0;
   let slow = false;
   let continueUrl = appOrigin + '/?project=fixture&signin=link';
+  publisherMount(t, {
+    requestFirstPublisher() {
+      if (slow) t.mock.timers.tick(7_000);
+      return Response.json({ email: publisher });
+    },
+  });
   let publisherExchanges = 0;
   let claimsWritten = 0;
   const fixtureState = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
@@ -884,16 +1006,6 @@ test('publisher claim requires a verified managed tenant account and signs a dis
   });
   t.mock.method(globalThis, 'fetch', async (target, options) => {
     const url = new URL(target);
-    if (url.hostname === 'metadata.google.internal') {
-      assert.equal(url.searchParams.get('audience'), endpoint);
-      if (slow) t.mock.timers.tick(7_000);
-      return new Response('fixture-identity');
-    }
-    if (url.href === endpoint) {
-      assert.equal(new Headers(options.headers).get('Authorization'), 'Bearer fixture-identity');
-      if (slow) t.mock.timers.tick(10_000);
-      return Response.json({ email: publisher });
-    }
     assert.equal(url.origin, identityOrigin);
     const payload = JSON.parse(options.body);
     assert.equal(payload.tenantId, 'fixture-tenant');
@@ -943,13 +1055,13 @@ test('publisher claim requires a verified managed tenant account and signs a dis
   const link = await call('auth/link', { query, data: { email: publisher } });
   assert.equal(link.status, 200);
   assert.deepEqual(await link.json(), { accepted: true });
-  assert.equal(Date.now() - linkStarted, 24_000);
+  assert.equal(Date.now() - linkStarted, 14_000);
   assert.equal(mail, 2);
   assert.deepEqual(roster, []);
 
   const started = Date.now();
   const response = await call('auth/redeem', { query, data: { email: publisher, code: 'first-publisher-code' } });
-  assert.equal(Date.now() - started, 31_000);
+  assert.equal(Date.now() - started, 21_000);
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), { signedIn: true, destination: appOrigin + '/' + query });
   const cookie = response.cookies.get('__Host-harborstep').value;

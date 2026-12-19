@@ -1,11 +1,14 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createRequire } from 'node:module';
+import { isAbsolute } from 'node:path';
 import { AppError, digest, email, field } from './workflow.ts';
-import { change, integration, origin, read, setting, sql } from './services.ts';
+import { change, origin, read, setting, sql } from './services.ts';
 
 export type Identity = { email: string; name: string; subject: string };
 export const sessionCookie = '__Host-harborstep';
 export const cookieOptions = { httpOnly: true, sameSite: 'lax', secure: true, path: '/' } as const;
 export const sessionSeconds = 8 * 60 * 60;
+const requireRuntime = createRequire(import.meta.url);
 
 export function equal(left: string, right: string) {
   const a = Buffer.from(left);
@@ -60,22 +63,32 @@ export function destination(parameters: URLSearchParams) {
 
 async function publisherEmail() {
   const endpoint = process.env.NEANDER_AUTH_FIRST_PUBLISHER_URL;
-  if (!endpoint) return;
-  const url = URL.parse(endpoint);
-  if (!url || url.protocol !== 'https:' || url.pathname !== '/cloud/auth/first-publisher' ||
-      url.username || url.password || url.search || url.hash) {
+  try {
+    if (!endpoint) {
+      const helper = process.env.NEANDER_PREVIEW_ACCOUNT_LINK_HELPER;
+      if (!helper) return;
+      if (!isAbsolute(helper)) throw new Error('Expected a mounted Preview helper');
+      const { requestPreviewOwner } = requireRuntime(helper) as { requestPreviewOwner(): Promise<string | null> };
+      const owner = await requestPreviewOwner();
+      return owner === null ? undefined : email(owner);
+    }
+
+    const runtime = URL.parse(process.env.NEANDER_PUBLISHED_RUNTIME_URL ?? '');
+    if (process.env.NEANDER_AUTH_CREDENTIAL_MODE !== 'app-pass' || !runtime ||
+        runtime.protocol !== 'https:' || runtime.href !== `${runtime.origin}/` ||
+        endpoint !== `${runtime.origin}/cloud/auth/first-publisher`) {
+      throw new Error('Invalid first-publisher binding');
+    }
+    // The published runtime mounts this adapter outside the standalone bundle.
+    const adapter: string = '/run/secrets/publisher.cjs';
+    const { requestFirstPublisher } = requireRuntime(adapter) as { requestFirstPublisher(): Promise<Response> };
+    const response = await requestFirstPublisher();
+    if (!response.ok) throw new Error('First-publisher lookup failed');
+    const publisher = await response.json() as { email: string };
+    return email(publisher.email);
+  } catch {
     throw new AppError(503, 'Workspace setup is temporarily unavailable.');
   }
-  const metadata = new URL('http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity');
-  metadata.searchParams.set('audience', url.href);
-  const token = await fetch(metadata, {
-    headers: { 'Metadata-Flavor': 'Google' }, redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(8000),
-  });
-  if (!token.ok) throw new AppError(503, 'Workspace setup is temporarily unavailable.');
-  const publisher = await integration<{ email: string }>(url, {
-    method: 'POST', headers: { Authorization: 'Bearer ' + await token.text() },
-  });
-  return email(publisher.email);
 }
 
 async function identityRequest(action: string, payload: Record<string, unknown>) {

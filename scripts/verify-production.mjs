@@ -11,6 +11,11 @@ let browser;
 try {
   execFileSync('docker',['run','--detach','--name',name,'--publish',`127.0.0.1:${port}:8080`,image],{stdio:'pipe'});
   await waitReady(origin);
+  execFileSync('docker', ['exec', name, 'node', '-e', `
+    const assert = require('node:assert/strict');
+    assert.equal(typeof require('@google-cloud/storage').Storage, 'function');
+    assert.equal(typeof require('@aws-sdk/client-scheduler').SchedulerClient.prototype.send, 'function');
+  `]);
   const response=await fetch(origin+'/api/health');assert.deepEqual(await response.json(),{status:'ok'});
   assert.equal((await fetch(origin+'/api/missing')).status,404);
   browser=await chromium.launch({headless:true});const page=await browser.newPage();const errors=[];
