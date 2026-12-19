@@ -1,6 +1,6 @@
 # Harborstep managed runtime
 
-Harborstep runs one onboarding workspace per Neander deployment. The first publisher uses the verified address on their Neander account. Harborstep checks the publisher endpoint using its workload identity and claims the lead role against that tenant's UID in PostgreSQL. Invited contacts use the same sign-in flow, then redeem their recipient-bound project invitation. A sign-in link proves email ownership. An invitation grants project access. Neither link grants a lead role.
+Harborstep runs one onboarding workspace per Neander deployment. The first publisher uses the verified address on their Neander account. Harborstep looks up that address through Neander's mounted publisher adapter and claims the lead role against the verified tenant UID in PostgreSQL. Shared Preview uses the mounted Preview owner helper. Invited contacts use the same sign-in flow, then redeem their recipient-bound project invitation. A sign-in link proves email ownership. An invitation grants project access. Neither link grants a lead role.
 
 ## Runtime bindings
 
@@ -11,8 +11,8 @@ Harborstep runs one onboarding workspace per Neander deployment. The first publi
 | `DATABASE_URL` | Neon PostgreSQL connection string with provider TLS configuration |
 | `HARBORSTEP_ORIGIN`, `HARBORSTEP_SESSION_SECRET` | Environment-specific links, signed app sessions and scoped scheduler authorization |
 | `NEANDER_AUTH_PROJECT_ID`, `NEANDER_AUTH_TENANT_ID`, `NEANDER_AUTH_API_KEY` | Native tenant email-link exchange and verified account lookup |
-| `NEANDER_AUTH_FIRST_PUBLISHER_URL` | Verified first publisher identity for workspace setup |
-| `NEANDER_STORAGE_BUCKET` | Private evidence storage using Google runtime workload identity |
+| `NEANDER_AUTH_FIRST_PUBLISHER_URL`, `NEANDER_AUTH_CREDENTIAL_MODE`, `NEANDER_PUBLISHED_RUNTIME_URL` | Verified first publisher lookup through the shared runtime in `app-pass` mode |
+| `NEANDER_STORAGE_BUCKET` | Private evidence storage through the Google Cloud Storage SDK and platform-provided Application Default Credentials |
 | `NEANDER_EMAIL_FROM`, `AWS_SES_CONFIGURATION_SET` | Managed sender and SES delivery configuration |
 | `AWS_REGION`, runtime AWS credentials, `AWS_SCHEDULER_GROUP`, `AWS_SCHEDULER_EXECUTION_ROLE_ARN`, `HARBORSTEP_REMINDER_FUNCTION_ARN` | Signed SES and Scheduler requests, Scheduler group and permission to invoke the declared function |
 

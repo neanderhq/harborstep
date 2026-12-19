@@ -51,6 +51,11 @@ x-neander:
       source: provisioned
       provider: IdentityPlatform
     - service: web
+      name: NEANDER_AUTH_CREDENTIAL_MODE
+      required: false
+      source: provisioned
+      provider: IdentityPlatform
+    - service: web
       name: HARBORSTEP_REMINDER_FUNCTION_ARN
       required: true
       source: provisioned

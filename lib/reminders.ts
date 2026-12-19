@@ -5,6 +5,16 @@ import { AppError, digest, queueReminders, unconfirmedReminders } from './workfl
 
 export const schedulerAuthorization = () => sign('reminder-schedule', origin());
 
+function matchesManagedSchedule(arn: string, group: string, name: string) {
+  const scope = process.env.NEANDER_PREVIEW_SCHEDULER_SOCKET ? 'preview' : 'published';
+  if (scope === 'published' && process.env.NEANDER_PUBLISHED_RUNTIME_SCHEDULING !== '1') {
+    return arn.endsWith('/' + group + '/' + name);
+  }
+  // The shared scheduler returns an AWS ARN with its own app-scoped name.
+  const match = /^arn:[\w-]+:scheduler:[\w-]+:\d{12}:schedule\/([\w.-]+)\/neander-[a-f0-9]{24}-(published|preview)-([a-f0-9]{20})$/.exec(arn);
+  return match?.[1] === group && match[2] === scope && match[3] === digest(name).slice(0, 20);
+}
+
 export async function ensureReminderSchedule() {
   const region = setting('AWS_REGION');
   const group = setting('AWS_SCHEDULER_GROUP');
@@ -35,7 +45,9 @@ export async function ensureReminderSchedule() {
   } finally {
     client.destroy();
   }
-  if (!ScheduleArn?.endsWith('/' + group + '/' + Name)) throw new AppError(502, 'Could not confirm the reminder schedule.');
+  if (!ScheduleArn || !matchesManagedSchedule(ScheduleArn, group, Name)) {
+    throw new AppError(502, 'Could not confirm the reminder schedule.');
+  }
   await change(workspace => {
     if (workspace.reminderSchedule?.fingerprint !== fingerprint) {
       workspace.reminderSchedule = { fingerprint, arn: ScheduleArn };
