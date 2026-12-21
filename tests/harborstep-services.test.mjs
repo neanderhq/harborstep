@@ -917,41 +917,55 @@ const uploadEvidence = (call, key, bytes = [1, 2, 3]) => call('evidence/project/
   rawBody: new Uint8Array(bytes),
 });
 
-test('overlapping evidence uploads can retain only one object for the last slot', async t => {
+test('overlapping evidence uploads can retain only one object for the last slot', { timeout: 5000 }, async t => {
   const state = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
   const task = state.projects[0].tasks[0];
   task.files = Array.from({ length: 29 }, (_, index) => ({
     id: 'legacy-' + index, name: 'Existing file', size: 1, visibility: 'lead',
   }));
-  const fixture = mailFixture(t, state);
+  const competing = Promise.withResolvers();
   const started = Promise.withResolvers();
   const finish = Promise.withResolvers();
-  const { objects } = evidenceStorageFixture(t, {
-    async beforeCreate(bytes) {
-      if (bytes[0] === 1) {
-        started.resolve();
-        await finish.promise;
+  let contenders = 0;
+  const fixture = mailFixture(t, state, {
+    async beforeSave(next) {
+      if (!next.evidenceReservations?.length) return;
+      // Both reservations reach the same revision before either update commits.
+      if (++contenders === 1) await competing.promise;
+      else {
+        competing.resolve();
+        await started.promise;
       }
     },
   });
+  const { objects } = evidenceStorageFixture(t, {
+    async beforeCreate() {
+      started.resolve();
+      await finish.promise;
+    },
+  });
   const { call } = await workspaceRoute();
-  const first = uploadEvidence(call, 'first');
+  const uploads = [uploadEvidence(call, 'first'), uploadEvidence(call, 'second', [2])];
   try {
-    await Promise.race([started.promise, first.then(() => assert.fail('Upload finished before the storage fixture was reached.'))]);
+    await Promise.race([
+      started.promise,
+      Promise.all(uploads).then(() => assert.fail('Uploads finished before the storage fixture was reached.')),
+    ]);
+    assert.equal(contenders, 2);
     const pending = fixture.workspace().evidenceReservations[0];
     assert.equal(fixture.workspace().projects[0].tasks[0].files.length, 29);
     const visible = await (await call('projects/project', { actor: lead })).json();
     assert.equal(visible.tasks[0].files.length, 29);
     assert.equal(visible.tasks[0].files.some(file => file.id === pending.fileId), false);
     assert.equal((await call('evidence/project/task/' + pending.fileId, { actor: contact })).status, 404);
-    const denied = await uploadEvidence(call, 'second', [2]);
+    const denied = await Promise.race(uploads);
     assert.equal(denied.status, 409);
     assert.match((await denied.json()).error, /evidence limit/);
     assert.equal(objects.size, 0);
   } finally {
     finish.resolve();
   }
-  assert.equal((await first).status, 201);
+  assert.deepEqual((await Promise.all(uploads)).map(response => response.status).sort(), [201, 409]);
   assert.equal(objects.size, 1);
   assert.equal(fixture.workspace().projects[0].tasks[0].files.length, 30);
   assert.deepEqual(fixture.workspace().evidenceReservations, []);
@@ -1017,13 +1031,15 @@ test('the scheduled sweep reclaims abandoned evidence and objects committed afte
     },
   });
   const legacy = 'harborstep/project/task/legacy';
+  const otherWorkspace = 'harborstep-evidence/11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222';
   objects.set(legacy, { bytes: Buffer.from([9]), generation: '1' });
+  objects.set(otherWorkspace, { bytes: Buffer.from([9]), generation: '2' });
   const { call } = await workspaceRoute();
   const tick = invocation => call('jobs/reminders', { data: {}, headers: {
     Authorization: 'Bearer ' + schedulerAuthorization(), 'X-Harborstep-Invocation': invocation,
   } });
   assert.equal((await uploadEvidence(call, 'abandoned')).status, 502);
-  const abandoned = [...objects.keys()].find(key => key !== legacy);
+  const abandoned = [...objects.keys()].at(-1);
 
   const late = uploadEvidence(call, 'late', [2]);
   try {
@@ -1036,13 +1052,14 @@ test('the scheduled sweep reclaims abandoned evidence and objects committed afte
     finish.resolve();
   }
   assert.equal((await late).status, 409);
-  const lateKey = [...objects.keys()].find(key => key !== legacy);
+  const lateKey = [...objects.keys()].at(-1);
   const replacement = await uploadEvidence(call, 'late', [2]);
   assert.equal(replacement.status, 201);
   const { id: saved } = await replacement.json();
   assert.equal((await tick('10000000-0000-0000-0000-000000000002')).status, 200);
   assert.deepEqual(deleted, [abandoned, lateKey]);
-  assert.equal(objects.size, 2);
+  assert.equal(objects.size, 3);
+  assert.ok(objects.has(otherWorkspace));
   assert.equal((await call('evidence/project/task/' + saved, { actor: contact })).status, 200);
   assert.deepEqual([...new Uint8Array(await (await call('evidence/project/task/legacy', { actor: contact })).arrayBuffer())], [9]);
 });

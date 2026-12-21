@@ -8,7 +8,7 @@ export type Plan = { id: string; name: string; tasks: PlanTask[]; version?: numb
 type CreationRequest = { key: string; details: string };
 type StoredPlan = Plan & { creationRequest?: CreationRequest };
 export type Evidence = { id: string; name: string; size: number; visibility: Owner; fingerprint?: string; objectId?: string };
-export type EvidenceReservation = {
+type EvidenceReservation = {
   project: string; task: string; fileId: string; objectId: string; fingerprint: string;
   expiresAt: number; reclaiming?: true;
 };
@@ -39,6 +39,7 @@ export type Workspace = {
   plans: StoredPlan[]; projects: Project[]; invites: Invite[]; mail: Mail[];
   inviteRequests?: InviteRequest[]; templateSeeded?: true;
   evidenceReservations?: EvidenceReservation[];
+  evidenceStorageId?: string;
   evidenceSweepPage?: string;
   reminderSchedule?: { fingerprint: string; arn: string; lastRun?: string; invocation?: string };
 };
