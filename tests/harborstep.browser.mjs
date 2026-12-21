@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { after, before, test } from 'node:test';
 import { chromium, expect } from '@playwright/test';
-import { apply, snapshot, taskFor, projectFor, evidenceFor } from '../lib/workflow.ts';
+import { apply, commentPage, commentPageSize, snapshot, taskFor, projectFor, evidenceFor } from '../lib/workflow.ts';
 import { mailMessage } from '../lib/services.ts';
 import { freePort, waitReady } from '../scripts/test-server.mjs';
 
@@ -81,6 +81,11 @@ async function session(t, state, actor, { phone = false, loseLaunch = false, los
         return await route.fulfill({ status: 303, headers: { location: url.href } });
       }
       if (!actor) return await route.fulfill({ status: 401, json: {} });
+      const path = url.pathname.split('/').slice(3);
+      if (path[0] === 'projects' && path[2] === 'tasks' && path[4] === 'comments') {
+        const task = taskFor(projectFor(state, actor, path[1]), actor, path[3]);
+        return await route.fulfill({ json: commentPage(task, actor, url.searchParams.get('before') ?? undefined) });
+      }
       if (url.pathname.startsWith('/api/workspace/evidence/')) {
         const [projectId, taskId, fileId] = url.pathname.split('/').slice(4);
         if (request.method() === 'GET') {
@@ -757,6 +762,46 @@ test('a contact sees both audiences before sharing and a comment retries a lost 
   await expect(comment).toHaveValue('');
   await expect(page.getByText('Please review the approval.')).toHaveCount(1);
   assert.equal(task.comments.length, 1);
+});
+
+test('older comments stay accessible across pages and respect the task audience', async t => {
+  const state = workspace();
+  const project = launch(state);
+  apply(state, lead, { action: 'invite', project: project.id, email: contact.email }, leads);
+  apply(state, contact, { action: 'redeem', token: state.mail[0].token }, leads);
+  const task = project.tasks[0];
+  const longNote = 'W'.repeat(3000);
+  task.comments.push({ id: 'old-shared', author: contact.name, text: longNote, at: '2026-01-01T00:00:00Z', visibility: 'customer' });
+  task.comments.push({ id: 'old-private', author: lead.name, text: 'Earlier internal note', at: '2026-01-01T00:00:00Z', visibility: 'lead' });
+  for (let index = 0; index < commentPageSize; index++) {
+    task.comments.push({ id: 'shared-' + index, author: contact.name, text: 'Recent note ' + index,
+      at: '2026-01-02T00:00:00Z', visibility: 'customer' });
+  }
+  const address = origin + '/?project=' + project.id + '&task=' + task.id;
+  const phone = await session(t, state, contact, { phone: true });
+  await phone.route('**/comments?before=*', route => route.fulfill({ status: 503, json: {} }), { times: 1 });
+  await phone.goto(address);
+  const older = phone.getByRole('button', { name: 'Older comments' });
+  await expect(phone.locator('.comments li')).toHaveCount(commentPageSize);
+  await older.focus();
+  await phone.keyboard.press('Enter');
+  await expect(phone.getByRole('alert')).toHaveText('Could not load older comments. Try again.');
+  await expect(older).toBeFocused();
+  await phone.keyboard.press('Enter');
+  await expect(phone.getByRole('heading', { name: 'Comments' })).toBeFocused();
+  await expect(phone.getByText(longNote, { exact: true })).toBeVisible();
+  await expect(phone.getByText('Earlier internal note')).toHaveCount(0);
+  await expect(older).toHaveCount(0);
+  assert.ok(await phone.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await phone.getByRole('button', { name: 'Latest comments' }).click();
+  await expect(phone.locator('.comments li')).toHaveCount(commentPageSize);
+  await expect(phone.getByText(longNote, { exact: true })).toHaveCount(0);
+
+  const desktop = await session(t, state, lead);
+  await desktop.goto(address);
+  await desktop.getByRole('button', { name: 'Older comments' }).click();
+  await expect(desktop.getByText('Earlier internal note')).toBeVisible();
+  await expect(desktop.getByText(longNote, { exact: true })).toBeVisible();
 });
 
 test('invitation form retries after a lost response without replacing the first link', async t => {

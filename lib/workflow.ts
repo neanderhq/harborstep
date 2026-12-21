@@ -128,6 +128,30 @@ export function evidenceFor(state: Workspace, actor: Actor, projectId: string, t
   return file;
 }
 
+export const taskCommentLimit = 100;
+export const commentPageSize = 20;
+
+export function commentPage(task: Task, actor: Actor, before?: string) {
+  const visible = (comment: Task['comments'][number]) => actor.lead || comment.visibility === 'customer';
+  const end = before === undefined
+    ? task.comments.length
+    : task.comments.findIndex(comment => comment.id === before && visible(comment));
+  if (end < 0) throw missing();
+  const comments = [];
+  let olderCommentsBefore: string | null = null;
+  for (let index = end - 1; index >= 0; index--) {
+    const comment = task.comments[index];
+    if (!visible(comment)) continue;
+    if (comments.length === commentPageSize) {
+      olderCommentsBefore = comments[comments.length - 1].id;
+      break;
+    }
+    const { id, author, text, at, visibility } = comment;
+    comments.push({ id, author, text, at, visibility });
+  }
+  return { comments: comments.reverse(), olderCommentsBefore };
+}
+
 export function blocked(project: Project, task: Task) {
   return task.dependencies.some(key => !project.tasks.find(item => item.id === key)?.completedAt);
 }
@@ -159,8 +183,7 @@ export function snapshot(state: Workspace, actor: Actor, leads: Lead[], now = ne
           blocked: blocked(project, task), dependencies: actor.lead ? task.dependencies : [],
           files: task.files.filter(file => actor.lead || file.visibility === 'customer')
             .map(({ id, name, size, visibility }) => ({ id, name, size, visibility })),
-          comments: task.comments.filter(comment => actor.lead || comment.visibility === 'customer')
-            .map(({ id, author, text, at, visibility }) => ({ id, author, text, at, visibility })),
+          ...commentPage(task, actor),
         })),
     })),
   };
@@ -442,7 +465,9 @@ export function apply(state: Workspace, actor: Actor, input: Record<string, unkn
     if (visibility === 'customer' && task.owner !== 'customer') throw new AppError(409, 'This task is internal.');
     const text = field(input.text, 'a comment', 3000);
     const request = creationRequest(actor, input.creationKey, [visibility, text]);
-    if (!replayCreation(task.comments, request)) task.comments.push({
+    if (replayCreation(task.comments, request)) return;
+    if (task.comments.length >= taskCommentLimit) throw new AppError(409, 'This task has reached its comment limit.');
+    task.comments.push({
       id: id(), author: actor.name, text, at: now.toISOString(), visibility, creationRequest: request,
     });
     return;
