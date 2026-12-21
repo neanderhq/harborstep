@@ -20,6 +20,8 @@ Neander runs the explicit migration profile before rollout. The runner takes a d
 
 Evidence uploads reserve a task slot in PostgreSQL before creating a private object. A retry with the same upload key can finish the reservation before it expires. Downloads recheck project membership, task ownership and file visibility before fetching completed evidence. The managed reminder job reclaims expired reservations and sweeps the workspace's evidence namespace using generation-matched deletes. Previously completed evidence retains its original object keys. Use normal database backups and bucket retention for recovery.
 
+Workspace sessions expire after eight hours and have individual records in PostgreSQL. Signing out deletes the current session record. Sessions issued before the session migration require a fresh sign-in.
+
 ## Scheduled reminders and mail
 
 Opening the authenticated lead workspace or setting up a project registers the environment's recurring managed schedule. Workspace loads retry failed registration while it is missing, after responding to the browser. Email-link redemption returns the session and original destination independently. Scheduler invokes the declared Lambda, which forwards an origin-scoped authorization value to the Harborstep job. The job uses current UTC deadlines, completion, project state and assignee authorization to enqueue reminders. Reassigning, completing or deferring a task invalidates an unsent reminder. A short claim prevents another worker from sending the same item and prevents reassignment while a reminder handoff is in progress.

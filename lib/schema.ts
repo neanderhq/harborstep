@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm';
-import { bigint, boolean, check, integer, jsonb, pgTable, text, uniqueIndex } from 'drizzle-orm/pg-core';
+import { bigint, boolean, check, index, integer, jsonb, pgTable, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core';
 import type { Workspace } from './workflow.ts';
 
 export const workspace = pgTable('harborstep_workspace', {
@@ -18,3 +18,8 @@ export const leads = pgTable('harborstep_leads', {
   uniqueIndex('harborstep_single_publisher').on(table.firstPublisher).where(sql`${table.firstPublisher}`),
   uniqueIndex('harborstep_lead_subject').on(table.subject),
 ]);
+
+export const sessions = pgTable('harborstep_sessions', {
+  id: uuid('id').primaryKey(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+}, table => [index('harborstep_sessions_expiry').on(table.expiresAt)]);

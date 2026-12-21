@@ -156,17 +156,29 @@ const later = await waitFor(async () => {
 }, 240_000, 'No subsequent managed tick arrived after task completion');
 assert.equal(later.messages.filter(item => item.kind === 'reminder' && item.project === project).length, 1);
 
-await app(root + '/auth/logout', { data: {} });
-session = undefined;
-await app(root, { status: 401 });
+const signedOut = session;
 await signIn(randomUUID());
-assert.ok((await read('/projects/' + project)).liveAt, 'Read go-live state in a new authenticated session');
+assert.ok(session !== signedOut, 'Establish a separate session for the same lead');
+await app(root + '/auth/logout', { data: {}, headers: { cookie: signedOut } });
+await app(root, { headers: { cookie: signedOut }, status: 401 });
+const comment = { action: 'comment', project, task, text: 'Certification after sign-out', creationKey: randomUUID() };
+await app(root, { data: comment, headers: { cookie: signedOut }, status: 401 });
+await app(root, { anonymous: true, status: 401 });
+const afterSignOut = await read('/projects/' + project);
+assert.ok(afterSignOut.liveAt, 'Read go-live state in the separate active session');
+assert.ok(!afterSignOut.tasks.find(item => item.id === task).comments.some(item => item.text === comment.text),
+  'Reject the signed-out session before changing workspace data');
+await action(comment);
+const afterComment = await read('/projects/' + project);
+assert.ok(afterComment.tasks.find(item => item.id === task).comments.some(item => item.text === comment.text),
+  'Save a workspace change in the separate active session');
 assert.equal(await (await app(download)).text(), contents);
 assert.ok((await read()).plans.some(item => item.id === plan.id));
 
 const passed = reference => ({ status: 'passed', reference });
 await writeFile(output, JSON.stringify({
-  auth: passed('Managed first-publisher sign-in email ' + signInReceipt + ' and fresh session'),
+  auth: passed('Managed first-publisher sign-in email ' + signInReceipt +
+    '. Signed-out session received 401 for read and mutation. Separate session read and saved successfully.'),
   database: passed('Saved plan ' + plan.id + ' and go-live project ' + project + ' reopened after sign-out'),
   storage: passed('Private object ' + file + ' matched uploaded bytes twice and denied anonymous access'),
   email: passed('Invitation inbox ' + invitation.id + ' / SES ' + invitationSend.providerId +
