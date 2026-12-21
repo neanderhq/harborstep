@@ -93,7 +93,7 @@ export async function GET(request: NextRequest, { params }: Context) {
     if (path[0] === 'evidence' && path.length === 4) {
       const [, project, task, file] = path;
       const item = evidenceFor(state, actor, project, task, file);
-      const bytes = await readObject(objectKey(project, task, file));
+      const bytes = await readObject(objectKey(project, task, item));
       const name = encodeURIComponent(item.name).replace(/['()*]/g, value => '%' + value.charCodeAt(0).toString(16));
       return new Response(bytes, { headers: {
         ...headers, 'Content-Type': 'application/octet-stream', 'X-Content-Type-Options': 'nosniff',
