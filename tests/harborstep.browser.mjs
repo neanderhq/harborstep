@@ -785,7 +785,7 @@ test('older comments stay accessible across pages and respect the task audience'
   await expect(phone.locator('.comments li')).toHaveCount(commentPageSize);
   await older.focus();
   await phone.keyboard.press('Enter');
-  await expect(phone.getByRole('alert')).toHaveText('Could not load older comments. Try again.');
+  await expect(phone.getByRole('main').getByRole('alert')).toHaveText('Could not load older comments. Try again.');
   await expect(older).toBeFocused();
   await phone.keyboard.press('Enter');
   await expect(phone.getByRole('heading', { name: 'Comments' })).toBeFocused();
