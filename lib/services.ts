@@ -4,7 +4,7 @@ import { Pool } from 'pg';
 import { SESv2Client, SendEmailCommand } from '@aws-sdk/client-sesv2';
 import type { Storage } from '@google-cloud/storage';
 import { AppError, currentRecipient, date, deferMail, digest, id, invitationSendFenced, invitationStatus, mailCutoff, pendingMail, projectFor, taskFor } from './workflow.ts';
-import type { Actor, Lead, Mail, Owner, Workspace } from './workflow.ts';
+import type { Actor, Evidence, Lead, Mail, Owner, Workspace } from './workflow.ts';
 
 const integrationTimeout = 12_000;
 // Use the same CommonJS SDK instance that the platform's preloader resolves.
@@ -239,20 +239,22 @@ export async function invitationDelivery(messageId: string) {
   return invitationStatus(mail, new Date());
 }
 
-function evidenceObject(key: string) {
+function evidenceBucket() {
   const bucket = setting('NEANDER_STORAGE_BUCKET');
   storage ??= new StorageClient({ timeout: integrationTimeout, retryOptions: { autoRetry: false } });
-  return storage.bucket(bucket).file(key);
+  return storage.bucket(bucket);
 }
 
+const storageCode = (error: unknown) => (error as { code?: number } | null)?.code;
+
 async function uploadObject(key: string, bytes: Uint8Array<ArrayBuffer>, contentHash: string) {
-  const file = evidenceObject(key);
+  const file = evidenceBucket().file(key);
   try {
     await file.save(Buffer.from(bytes), {
       resumable: false, contentType: 'application/octet-stream', preconditionOpts: { ifGenerationMatch: 0 },
     });
   } catch (error) {
-    if ((error as { code?: number } | null)?.code !== 412) {
+    if (storageCode(error) !== 412) {
       throw new AppError(502, 'Evidence storage is temporarily unavailable.');
     }
     const saved = await readObject(key);
@@ -261,7 +263,13 @@ async function uploadObject(key: string, bytes: Uint8Array<ArrayBuffer>, content
 }
 
 const hashBytes = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
-export const objectKey = (project: string, task: string, file: string) => `harborstep/${project}/${task}/${file}`;
+const evidencePrefix = 'harborstep-evidence/';
+const reservedKey = (objectId: string) => evidencePrefix + objectId;
+const reservationDuration = 15 * 60_000;
+const uploadWindow = 2 * integrationTimeout;
+
+export const objectKey = (project: string, task: string, file: Evidence) =>
+  file.objectId ? reservedKey(file.objectId) : `harborstep/${project}/${task}/${file.id}`;
 
 export async function saveEvidence(
   projectId: string, taskId: string, actorFor: (leads: Lead[]) => Actor,
@@ -269,34 +277,137 @@ export async function saveEvidence(
 ) {
   const contentHash = hashBytes(bytes);
   const fingerprint = digest(JSON.stringify([name, visibility, contentHash]));
-  const { state, leads } = await read();
-  const actor = actorFor(leads);
-  const fileId = requestKey ? digest(JSON.stringify([actor.email, actor.subject, requestKey])) : id();
+  const unkeyedId = id();
+  const objectId = id();
+  const expired = () => new AppError(409, 'This upload reservation expired. Retry the upload shortly.');
   function target(workspace: Workspace, roster: Lead[]) {
     const current = actorFor(roster);
     const task = taskFor(projectFor(workspace, current, projectId), current, taskId);
+    const fileId = requestKey ? digest(JSON.stringify([current.email, current.subject, requestKey])) : unkeyedId;
     if (visibility === 'lead' && !current.lead) throw new AppError(404, 'This item is unavailable.');
     if (visibility === 'customer' && task.owner !== 'customer') {
       throw new AppError(400, 'Internal tasks can only hold internal evidence.');
     }
     const existing = task.files.find(file => file.id === fileId);
-    if (existing && existing.fingerprint !== fingerprint) {
+    const reservations = workspace.evidenceReservations?.filter(row => row.project === projectId && row.task === taskId) ?? [];
+    const pending = reservations.find(row => row.fileId === fileId);
+    if ((existing && existing.fingerprint !== fingerprint) || (pending && pending.fingerprint !== fingerprint)) {
       throw new AppError(409, 'This upload already saved with different details. Choose the file again.');
     }
-    if (!existing && task.files.length >= 30) throw new AppError(409, 'This task has reached its evidence limit.');
-    return { task, existing };
+    return { task, fileId, existing, pending, reservedCount: reservations.length };
   }
-  if (target(state, leads).existing) return fileId;
-  await uploadObject(objectKey(projectId, taskId, fileId), bytes, contentHash);
+
+  const { state, leads } = await read();
+  const completed = target(state, leads).existing;
+  if (completed) return completed.id;
+  const reservation = await change((workspace, roster) => {
+    const { task, fileId, existing, pending, reservedCount } = target(workspace, roster);
+    if (existing) return { fileId };
+    const now = Date.now();
+    if (pending) {
+      if (pending.reclaiming || pending.expiresAt - now < uploadWindow) throw expired();
+      return { fileId, pending };
+    }
+    if (task.files.length + reservedCount >= 30) throw new AppError(409, 'This task has reached its evidence limit.');
+    const storageId = workspace.evidenceStorageId ??= id();
+    const created = {
+      project: projectId, task: taskId, fileId, objectId: storageId + '/' + objectId, fingerprint,
+      expiresAt: now + reservationDuration,
+    };
+    (workspace.evidenceReservations ??= []).push(created);
+    return { fileId, pending: created };
+  });
+  const { fileId, pending } = reservation;
+  if (!pending) return fileId;
+  if (pending.expiresAt - Date.now() < uploadWindow) throw expired();
+  await uploadObject(reservedKey(pending.objectId), bytes, contentHash);
   await change((workspace, roster) => {
-    const { task, existing } = target(workspace, roster);
-    if (!existing) task.files.push({ id: fileId, name, size: bytes.length, visibility, fingerprint });
+    const latest = target(workspace, roster);
+    if (latest.existing?.objectId === pending.objectId) return;
+    if (latest.pending?.objectId !== pending.objectId || latest.pending.reclaiming || latest.pending.expiresAt <= Date.now()) {
+      throw expired();
+    }
+    latest.task.files.push({ id: fileId, name, size: bytes.length, visibility, fingerprint, objectId: pending.objectId });
+    workspace.evidenceReservations = workspace.evidenceReservations?.filter(row => row.objectId !== pending.objectId);
   });
   return fileId;
 }
 
+async function deleteEvidenceGeneration(key: string, generation: string | number | undefined) {
+  if (!generation || !/^\d+$/.test(String(generation))) throw new Error('Evidence object generation is unavailable.');
+  await evidenceBucket().file(key, { preconditionOpts: { ifGenerationMatch: generation } }).delete({ ignoreNotFound: true });
+}
+
+async function reclaimExpiredEvidence(state: Workspace) {
+  const now = Date.now();
+  if (!state.evidenceReservations?.some(row => row.expiresAt <= now)) return;
+  const claimed = await change(workspace => {
+    const expired = workspace.evidenceReservations?.filter(row => row.expiresAt <= now).slice(0, 8) ?? [];
+    // Fencing and finalization use the same workspace revision.
+    for (const row of expired) row.reclaiming = true;
+    return expired;
+  });
+  const results = await Promise.allSettled(claimed.map(async row => {
+    const key = reservedKey(row.objectId);
+    try {
+      const [metadata] = await evidenceBucket().file(key).getMetadata();
+      await deleteEvidenceGeneration(key, metadata.generation);
+    } catch (error) {
+      if (storageCode(error) !== 404) throw error;
+    }
+    return row.objectId;
+  }));
+  const attempted = new Set(claimed.map(row => row.objectId));
+  const removed = new Set(results.flatMap(result => result.status === 'fulfilled' ? [result.value] : []));
+  if (attempted.size) await change(workspace => {
+    const rows = workspace.evidenceReservations ?? [];
+    // Let later reservations progress even if a single generation cannot be deleted yet.
+    workspace.evidenceReservations = [
+      ...rows.filter(row => !attempted.has(row.objectId)),
+      ...rows.filter(row => attempted.has(row.objectId) && !removed.has(row.objectId)),
+    ];
+  });
+  if (results.some(result => result.status === 'rejected')) throw new Error('Evidence cleanup needs another attempt.');
+}
+
+async function reclaimLateEvidence(state: Workspace) {
+  if (!state.evidenceStorageId) return;
+  const bucket = evidenceBucket();
+  const prefix = reservedKey(state.evidenceStorageId + '/');
+  const pageToken = state.evidenceSweepPage;
+  const [files, next] = await bucket.getFiles({ prefix, maxResults: 32, autoPaginate: false, pageToken });
+  // Read after listing. Object IDs are reserved before creation and never reused.
+  const { state: latest } = await read();
+  if (latest.evidenceStorageId !== state.evidenceStorageId) return;
+  const retained = new Set(latest.evidenceReservations?.map(row => row.objectId));
+  for (const project of latest.projects) for (const task of project.tasks) {
+    for (const file of task.files) if (file.objectId) retained.add(file.objectId);
+  }
+  const orphans = files.filter(file => {
+    return file.name.startsWith(prefix) && /^[0-9a-f-]{36}$/.test(file.name.slice(prefix.length)) &&
+      !retained.has(file.name.slice(evidencePrefix.length));
+  });
+  const results = await Promise.allSettled(orphans.map(file => deleteEvidenceGeneration(file.name, file.metadata.generation)));
+  if (next?.pageToken !== pageToken) await change(workspace => {
+    if (workspace.evidenceStorageId === state.evidenceStorageId && workspace.evidenceSweepPage === pageToken) {
+      workspace.evidenceSweepPage = next?.pageToken;
+    }
+  });
+  if (results.some(result => result.status === 'rejected')) throw new Error('Evidence cleanup needs another attempt.');
+}
+
+export async function reclaimEvidence() {
+  try {
+    const { state } = await read();
+    // Inventory catches a provider write that arrives after its reservation was reclaimed.
+    const results = await Promise.allSettled([reclaimExpiredEvidence(state), reclaimLateEvidence(state)]);
+    if (results.every(result => result.status === 'fulfilled')) return;
+  } catch { /* Cleanup can retry on the next scheduled invocation. */ }
+  console.warn('Harborstep evidence cleanup needs another attempt.');
+}
+
 export async function readObject(key: string) {
-  const file = evidenceObject(key);
+  const file = evidenceBucket().file(key);
   try {
     const [bytes] = await file.download();
     return new Uint8Array(bytes);
