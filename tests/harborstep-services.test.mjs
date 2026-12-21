@@ -79,6 +79,7 @@ function environment(t) {
     NEANDER_AUTH_PROJECT_ID: 'fixture', NEANDER_AUTH_TENANT_ID: 'fixture-tenant', NEANDER_AUTH_API_KEY: 'fixture',
     NEANDER_AUTH_FIRST_PUBLISHER_URL: '', NEANDER_AUTH_CREDENTIAL_MODE: '', NEANDER_PUBLISHED_RUNTIME_URL: '',
     NEANDER_PREVIEW_ACCOUNT_LINK_HELPER: '',
+    TRUSTED_CLIENT_IP_HEADER: '',
     NEANDER_STORAGE_BUCKET: 'fixture',
   };
   const previous = Object.fromEntries(Object.keys(values).map(key => [key, process.env[key]]));
@@ -1082,6 +1083,105 @@ test('publisher claim requires a verified managed tenant account and signs a dis
   assert.notEqual(first.subject, outsider.subject);
   assert.deepEqual(session(sessionValue(first)), first);
   assert.equal(session(sessionValue(first) + 'changed'), undefined);
+});
+
+test('auth budgets stop work for exhausted requesters and link destinations', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-10-02T12:00:00Z') });
+  const publisher = 'publisher-budget@example.test';
+  const localId = 'budget-fixture-id';
+  const counters = { reads: 0, publisher: 0, mail: 0, exchanges: 0, lookups: 0 };
+  environment(t);
+  process.env.TRUSTED_CLIENT_IP_HEADER = 'x-fixture-client-ip';
+  process.env.NEANDER_PREVIEW_ACCOUNT_LINK_HELPER = publisherMount(t, {
+    requestPreviewOwner() {
+      counters.publisher++;
+      return publisher;
+    },
+  });
+  t.mock.method(Pool.prototype, 'query', async query => {
+    assert.match(query, /^SELECT/);
+    counters.reads++;
+    const data = JSON.stringify({ plans: [], projects: [], invites: [], mail: [] });
+    return { rows: [{ revision: '0', data, leads: '[]' }] };
+  });
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const action = new URL(url).pathname.split(':').at(-1);
+    const payload = JSON.parse(options.body);
+    if (action === 'sendOobCode') {
+      counters.mail++;
+      assert.equal(payload.email, publisher);
+      return Response.json({});
+    }
+    if (action === 'signInWithEmailLink') {
+      counters.exchanges++;
+      if (payload.oobCode !== 'valid-fixture') return new Response(null, { status: 400 });
+      const claims = Buffer.from(JSON.stringify({
+        aud: 'fixture', iss: 'https://securetoken.google.com/fixture', sub: localId,
+        firebase: { tenant: 'fixture-tenant' },
+      })).toString('base64url');
+      return Response.json({ localId, idToken: 'header.' + claims + '.signature' });
+    }
+    assert.equal(action, 'lookup');
+    counters.lookups++;
+    return Response.json({ users: [{ localId, email: former, emailVerified: true }] });
+  });
+  const { call } = await workspaceRoute();
+  const link = (ip, email) => call('auth/link', { headers: { 'x-fixture-client-ip': ip }, data: { email } });
+  const redeem = (ip, code) => call('auth/redeem', {
+    headers: { 'x-fixture-client-ip': ip }, data: { email: former, code },
+  });
+  const blocked = async request => {
+    const before = { ...counters };
+    assert.equal((await request()).status, 429);
+    assert.deepEqual(counters, before, 'A throttled request must stop before downstream work');
+  };
+
+  for (let i = 0; i < 8; i++) {
+    assert.equal((await link('192.0.2.1', `unknown-${i}@example.test`)).status, 200);
+  }
+  await blocked(() => link('192.0.2.1', publisher));
+  assert.equal((await link('192.0.2.2', publisher)).status, 200);
+  assert.equal((await link('192.0.2.3', publisher)).status, 200);
+  assert.equal((await link('192.0.2.4', publisher)).status, 200);
+  assert.equal(counters.mail, 3);
+  await blocked(() => link('192.0.2.5', '  ' + publisher.toUpperCase() + '  '));
+
+  for (let i = 0; i < 12; i++) {
+    assert.equal((await redeem('192.0.2.1', 'expired-fixture')).status, 401);
+  }
+  assert.equal(counters.exchanges, 12);
+  await blocked(() => redeem('192.0.2.1', 'valid-fixture'));
+  const independent = await redeem('192.0.2.2', 'valid-fixture');
+  assert.equal(independent.status, 200);
+  assert.equal(session(independent.cookies.get('__Host-harborstep')?.value)?.email, former);
+
+  const beforeOversize = { ...counters };
+  assert.equal((await link('192.0.2.2', 'a'.repeat(2048))).status, 413);
+  assert.equal((await redeem('192.0.2.2', 'a'.repeat(16 * 1024))).status, 413);
+  assert.deepEqual(counters, beforeOversize);
+
+  t.mock.timers.tick(60_000);
+  assert.equal((await link('192.0.2.1', publisher)).status, 200);
+  assert.equal((await redeem('192.0.2.1', 'valid-fixture')).status, 200);
+});
+
+test('auth requester fallback applies on unbound ingress and on missing or invalid addresses', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-10-02T12:02:00Z') });
+  mailFixture(t, { plans: [], projects: [], invites: [], mail: [] });
+  const { call } = await workspaceRoute();
+  const link = (index, headers) => call('auth/link', {
+    headers, data: { email: `fallback-${index}@example.test` },
+  });
+  for (let i = 0; i < 30; i++) {
+    assert.equal((await link(i, { 'x-fixture-client-ip': '192.0.2.10' })).status, 200);
+  }
+  const reads = Pool.prototype.query.mock.callCount();
+  assert.equal((await link(30, { 'x-fixture-client-ip': '192.0.2.11' })).status, 429);
+  process.env.TRUSTED_CLIENT_IP_HEADER = 'x-fixture-client-ip';
+  assert.equal((await link(31, {})).status, 429);
+  assert.equal((await link(32, { 'x-fixture-client-ip': '192.0.2.11, 192.0.2.12' })).status, 429);
+  assert.equal(Pool.prototype.query.mock.callCount(), reads);
+  assert.equal((await link(33, { 'x-fixture-client-ip': '192.0.2.11' })).status, 200);
 });
 
 test('auth links preserve only safe same-origin destinations', () => {
