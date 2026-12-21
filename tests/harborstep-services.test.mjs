@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Pool } from 'pg';
 import { SendEmailCommand, SESv2Client } from '@aws-sdk/client-sesv2';
 import { CreateScheduleCommand, SchedulerClient } from '@aws-sdk/client-scheduler';
-import { change, deliver, invitationDelivery, saveEvidence } from '../lib/services.ts';
+import { change, deliver, invitationDelivery } from '../lib/services.ts';
 import { destination, redeemSignInLink, sendSignInLink, session, sessionValue } from '../lib/identity.ts';
 import { readSignInLink } from '../lib/sign-in-link.ts';
 import { ensureReminderSchedule, runReminders, schedulerAuthorization } from '../lib/reminders.ts';
@@ -16,7 +16,7 @@ import { handler } from '../lambda/reminders.mjs';
 import { apply, digest, projectFor, queueReminders, reconcileReminder, seedTemplate, snapshot, taskFor } from '../lib/workflow.ts';
 
 const appOrigin = 'https://harborstep.example.test';
-const { File } = createRequire(import.meta.url)('@google-cloud/storage');
+const { Bucket, File } = createRequire(import.meta.url)('@google-cloud/storage');
 const identityOrigin = 'https://identitytoolkit.googleapis.com';
 const runtimeOrigin = 'https://platform.example.test';
 const publisherEndpoint = runtimeOrigin + '/cloud/auth/first-publisher';
@@ -53,13 +53,14 @@ async function workspaceRoute() {
   try {
     const { GET, POST } = await import(pathToFileURL(routePath).href);
     const { NextRequest, afterTasks } = await import(fixture);
-    const call = (path, { query = '', actor, headers, data } = {}) => {
+    const call = (path, { query = '', actor, headers, data, rawBody } = {}) => {
+      const post = data !== undefined || rawBody !== undefined;
       const request = new NextRequest(appOrigin + '/api/workspace/' + path + query, {
-        method: data ? 'POST' : 'GET',
+        method: post ? 'POST' : 'GET',
         headers: { Origin: appOrigin, ...(actor && { Cookie: '__Host-harborstep=' + sessionValue(actor) }), ...headers },
-        body: data && JSON.stringify(data),
+        body: rawBody ?? (data === undefined ? undefined : JSON.stringify(data)),
       });
-      return (data ? POST : GET)(request, { params: Promise.resolve({ path: path ? path.split('/') : [] }) });
+      return (post ? POST : GET)(request, { params: Promise.resolve({ path: path ? path.split('/') : [] }) });
     };
     return { call, afterTasks };
   } finally {
@@ -865,46 +866,185 @@ test('retry after provider acceptance and a lost invite response preserves the o
   assert.equal(await change((workspace, leads) => apply(workspace, actor, { action: 'redeem', token }, leads)), 'project');
 });
 
-test('evidence retries preserve the create-only object across failed and committed database writes', async t => {
-  const state = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
+function evidenceStorageFixture(t, { beforeCreate } = {}) {
   const objects = new Map();
-  let writes = 0;
-  let rejectWrite = true;
-  const fixture = mailFixture(t, state, {
-    beforeSave() {
-      if (!rejectWrite) return;
-      rejectWrite = false;
-      return true;
-    },
-  });
+  const deleted = [];
+  let generation = 9007199254740992n;
   t.mock.method(File.prototype, 'save', async function (bytes, options) {
     assert.equal(this.bucket.name, 'fixture');
     assert.equal(options.preconditionOpts.ifGenerationMatch, 0);
     assert.equal(options.resumable, false);
+    await beforeCreate?.(bytes);
     if (objects.has(this.name)) throw Object.assign(new Error('Object already exists'), { code: 412 });
-    writes++;
-    objects.set(this.name, bytes);
+    objects.set(this.name, { bytes, generation: String(++generation) });
   });
   t.mock.method(File.prototype, 'download', async function () {
     assert.equal(this.bucket.name, 'fixture');
     assert.ok(objects.has(this.name));
-    return [objects.get(this.name)];
+    return [objects.get(this.name).bytes];
   });
-  const submit = (bytes = [1, 2, 3]) => saveEvidence('project', 'task', () => lead, 'approval.txt', new Uint8Array(bytes), 'lead', 'selection');
-  await assert.rejects(submit(), { status: 502 });
-  await assert.rejects(submit([4, 5, 6]), { status: 409 });
-  const saved = await submit();
-  assert.equal(await submit(), saved);
-  assert.equal(writes, 1);
-  assert.equal(objects.size, 1);
-  assert.deepEqual(fixture.workspace().projects[0].tasks[0].files.map(item => item.id), [saved]);
+  t.mock.method(File.prototype, 'getMetadata', async function () {
+    const item = objects.get(this.name);
+    if (!item) throw Object.assign(new Error('Object missing'), { code: 404 });
+    return [{ generation: item.generation }];
+  });
+  t.mock.method(File.prototype, 'delete', async function (options) {
+    const item = objects.get(this.name);
+    assert.equal(options.ignoreNotFound, true);
+    if (item) {
+      assert.equal(this.instancePreconditionOpts.ifGenerationMatch, item.generation);
+      deleted.push(this.name);
+      objects.delete(this.name);
+    }
+    return [{}];
+  });
+  t.mock.method(Bucket.prototype, 'getFiles', async function ({ prefix, autoPaginate, maxResults }) {
+    assert.equal(autoPaginate, false);
+    const files = [...objects].filter(([key]) => key.startsWith(prefix)).slice(0, maxResults).map(([key, item]) => {
+      const file = this.file(key);
+      file.metadata = { generation: item.generation };
+      return file;
+    });
+    return [files, null];
+  });
+  return { objects, deleted };
+}
+
+const contact = { email: former, subject: 'former', name: 'Assigned contact' };
+const uploadEvidence = (call, key, bytes = [1, 2, 3]) => call('evidence/project/task', {
+  actor: contact,
+  headers: { 'X-Evidence-Name': 'approval.txt', 'X-Evidence-Visibility': 'customer', 'X-Evidence-Key': key },
+  rawBody: new Uint8Array(bytes),
+});
+
+test('overlapping evidence uploads can retain only one object for the last slot', async t => {
+  const state = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
+  const task = state.projects[0].tasks[0];
+  task.files = Array.from({ length: 29 }, (_, index) => ({
+    id: 'legacy-' + index, name: 'Existing file', size: 1, visibility: 'lead',
+  }));
+  const fixture = mailFixture(t, state);
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const { objects } = evidenceStorageFixture(t, {
+    async beforeCreate(bytes) {
+      if (bytes[0] === 1) {
+        started.resolve();
+        await finish.promise;
+      }
+    },
+  });
   const { call } = await workspaceRoute();
+  const first = uploadEvidence(call, 'first');
+  try {
+    await Promise.race([started.promise, first.then(() => assert.fail('Upload finished before the storage fixture was reached.'))]);
+    const pending = fixture.workspace().evidenceReservations[0];
+    assert.equal(fixture.workspace().projects[0].tasks[0].files.length, 29);
+    const visible = await (await call('projects/project', { actor: lead })).json();
+    assert.equal(visible.tasks[0].files.length, 29);
+    assert.equal(visible.tasks[0].files.some(file => file.id === pending.fileId), false);
+    assert.equal((await call('evidence/project/task/' + pending.fileId, { actor: contact })).status, 404);
+    const denied = await uploadEvidence(call, 'second', [2]);
+    assert.equal(denied.status, 409);
+    assert.match((await denied.json()).error, /evidence limit/);
+    assert.equal(objects.size, 0);
+  } finally {
+    finish.resolve();
+  }
+  assert.equal((await first).status, 201);
+  assert.equal(objects.size, 1);
+  assert.equal(fixture.workspace().projects[0].tasks[0].files.length, 30);
+  assert.deepEqual(fixture.workspace().evidenceReservations, []);
+});
+
+test('evidence retries preserve the create-only object across failed and committed database writes', async t => {
+  const state = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
+  let rejectFinalize = true;
+  const fixture = mailFixture(t, state, {
+    beforeSave(next) {
+      if (rejectFinalize && next.projects[0].tasks[0].files.length) {
+        rejectFinalize = false;
+        return true;
+      }
+    },
+  });
+  const { objects } = evidenceStorageFixture(t);
+  const { call } = await workspaceRoute();
+  const submit = bytes => uploadEvidence(call, 'selection', bytes);
+  assert.equal((await submit()).status, 502);
+  const [pending] = fixture.workspace().evidenceReservations;
+  const [objectKey] = objects.keys();
+  assert.equal((await submit([4, 5, 6])).status, 409);
+  const response = await submit();
+  assert.equal(response.status, 201);
+  const { id: saved } = await response.json();
+  assert.equal(saved, pending.fileId);
+  assert.deepEqual(await (await submit()).json(), { id: saved });
+  assert.deepEqual([...objects.keys()], [objectKey]);
+  assert.deepEqual(fixture.workspace().evidenceReservations, []);
+  assert.deepEqual(fixture.workspace().projects[0].tasks[0].files.map(item => item.id), [saved]);
   const path = 'evidence/project/task/' + saved;
   assert.equal((await call(path)).status, 401);
-  assert.equal((await call(path, { actor: { email: former, subject: 'former' } })).status, 404);
-  const response = await call(path, { actor: lead });
-  assert.equal(response.status, 200);
-  assert.deepEqual([...new Uint8Array(await response.arrayBuffer())], [1, 2, 3]);
+  assert.equal((await call(path, { actor: { email: current, subject: 'current' } })).status, 404);
+  const download = await call(path, { actor: contact });
+  assert.equal(download.status, 200);
+  assert.deepEqual([...new Uint8Array(await download.arrayBuffer())], [1, 2, 3]);
+});
+
+test('the scheduled sweep reclaims abandoned evidence and objects committed after expiration', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2025-12-01T12:00:00Z') });
+  const state = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
+  state.projects[0].tasks[0].files = [{ id: 'legacy', name: 'Legacy evidence', size: 1, visibility: 'customer' }];
+  let rejectFinalize = true;
+  const fixture = mailFixture(t, state, {
+    beforeSave(next) {
+      if (rejectFinalize && next.projects[0].tasks[0].files.length > 1) {
+        rejectFinalize = false;
+        return true;
+      }
+    },
+  });
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  let holdWrite = true;
+  const { objects, deleted } = evidenceStorageFixture(t, {
+    async beforeCreate(bytes) {
+      if (bytes[0] === 2 && holdWrite) {
+        holdWrite = false;
+        started.resolve();
+        await finish.promise;
+      }
+    },
+  });
+  const legacy = 'harborstep/project/task/legacy';
+  objects.set(legacy, { bytes: Buffer.from([9]), generation: '1' });
+  const { call } = await workspaceRoute();
+  const tick = invocation => call('jobs/reminders', { data: {}, headers: {
+    Authorization: 'Bearer ' + schedulerAuthorization(), 'X-Harborstep-Invocation': invocation,
+  } });
+  assert.equal((await uploadEvidence(call, 'abandoned')).status, 502);
+  const abandoned = [...objects.keys()].find(key => key !== legacy);
+
+  const late = uploadEvidence(call, 'late', [2]);
+  try {
+    await Promise.race([started.promise, late.then(() => assert.fail('Upload finished before the storage fixture was reached.'))]);
+    t.mock.timers.tick(16 * 60_000);
+    assert.equal((await tick('10000000-0000-0000-0000-000000000001')).status, 200);
+    assert.deepEqual(fixture.workspace().evidenceReservations, []);
+    assert.deepEqual(deleted, [abandoned]);
+  } finally {
+    finish.resolve();
+  }
+  assert.equal((await late).status, 409);
+  const lateKey = [...objects.keys()].find(key => key !== legacy);
+  const replacement = await uploadEvidence(call, 'late', [2]);
+  assert.equal(replacement.status, 201);
+  const { id: saved } = await replacement.json();
+  assert.equal((await tick('10000000-0000-0000-0000-000000000002')).status, 200);
+  assert.deepEqual(deleted, [abandoned, lateKey]);
+  assert.equal(objects.size, 2);
+  assert.equal((await call('evidence/project/task/' + saved, { actor: contact })).status, 200);
+  assert.deepEqual([...new Uint8Array(await (await call('evidence/project/task/legacy', { actor: contact })).arrayBuffer())], [9]);
 });
 
 test('the web service declares the shared credential mode alongside its first-publisher URL', () => {
