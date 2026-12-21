@@ -13,7 +13,7 @@ import { destination, redeemSignInLink, sendSignInLink, session, sessionValue } 
 import { readSignInLink } from '../lib/sign-in-link.ts';
 import { ensureReminderSchedule, runReminders, schedulerAuthorization } from '../lib/reminders.ts';
 import { handler } from '../lambda/reminders.mjs';
-import { apply, digest, projectFor, queueReminders, reconcileReminder, seedTemplate, snapshot, taskFor } from '../lib/workflow.ts';
+import { apply, commentPageSize, digest, projectFor, queueReminders, reconcileReminder, seedTemplate, snapshot, taskCommentLimit, taskFor } from '../lib/workflow.ts';
 
 const appOrigin = 'https://harborstep.example.test';
 const { Bucket, File } = createRequire(import.meta.url)('@google-cloud/storage');
@@ -162,6 +162,81 @@ function mailFixture(t, workspace, { beforeSave, afterSave, send, storage, roste
   });
   return { accepted, requests, workspace: () => state };
 }
+
+test('workspace API caps stored comments and pages history for the authorized audience', async t => {
+  const assigned = { email: former, name: 'Assigned contact', subject: 'former' };
+  const other = { email: current, name: 'Other contact', subject: 'current' };
+  const workspace = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
+  const task = workspace.projects[0].tasks[0];
+  const at = '2026-01-01T00:00:00.000Z';
+  task.comments = Array.from({ length: taskCommentLimit - 1 }, (_, index) => ({
+    id: 'saved-' + index, author: lead.name, at, text: 'Saved note ' + index,
+    visibility: index % 2 === 0 ? 'lead' : 'customer',
+  }));
+  let writes = 0;
+  const fixture = mailFixture(t, workspace, { afterSave: () => { writes++; } });
+  const { call } = await workspaceRoute();
+  const data = { action: 'comment', project: project.id, task: task.id, text: 'Final note', creationKey: 'final-note' };
+  const history = `projects/${project.id}/tasks/${task.id}/comments`;
+  const get = async (path, actor, before) => {
+    const query = before === undefined ? '' : '?' + new URLSearchParams({ before });
+    const response = await call(path, { actor, query });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const initial = await get(history, assigned);
+
+  const candidates = [data, { ...data, creationKey: 'other-final-note' }];
+  const results = await Promise.all(candidates.map(data => call('', { actor: assigned, data })));
+  assert.deepEqual(results.map(response => response.status).sort(), [200, 409]);
+  const saved = structuredClone(fixture.workspace());
+  assert.equal(saved.projects[0].tasks[0].comments.length, taskCommentLimit);
+  assert.equal(writes, 1);
+  const rejected = await call('', { actor: assigned, data: { ...data, creationKey: 'over-limit' } });
+  assert.equal(rejected.status, 409);
+  assert.match((await rejected.json()).error, /comment limit/);
+  assert.equal(writes, 1);
+  assert.deepEqual(fixture.workspace(), saved);
+  const winning = candidates[results.findIndex(response => response.status === 200)];
+  assert.equal((await call('', { actor: assigned, data: winning })).status, 200);
+  assert.deepEqual(fixture.workspace(), saved);
+
+  const stored = saved.projects[0].tasks[0].comments;
+  const publicIds = stored.filter(comment => comment.visibility === 'customer').map(comment => comment.id);
+  const ids = page => page.comments.map(comment => comment.id);
+  const latest = await get(history, assigned);
+  assert.deepEqual(ids(latest), publicIds.slice(-commentPageSize));
+  assert.ok(latest.comments.every(comment => comment.visibility === 'customer' && !('creationRequest' in comment)));
+  const workspaceView = await get('', assigned);
+  const projectView = await get('projects/' + project.id, assigned);
+  for (const preview of [workspaceView.projects[0].tasks[0], projectView.tasks[0]]) {
+    assert.deepEqual(preview.comments, latest.comments);
+    assert.equal(preview.olderCommentsBefore, latest.olderCommentsBefore);
+  }
+
+  const previous = await get(history, assigned, initial.olderCommentsBefore);
+  assert.deepEqual(ids(previous), publicIds.slice(-2 * commentPageSize - 1, -commentPageSize - 1));
+  const seen = [];
+  for (let page = latest; ;) {
+    assert.ok(page.comments.length <= commentPageSize);
+    seen.unshift(...ids(page));
+    if (!page.olderCommentsBefore) break;
+    page = await get(history, assigned, page.olderCommentsBefore);
+  }
+  assert.deepEqual(seen, publicIds);
+
+  const leadPage = await get(history, lead);
+  assert.deepEqual(ids(leadPage), stored.slice(-commentPageSize).map(comment => comment.id));
+  assert.ok(leadPage.comments.some(comment => comment.visibility === 'lead'));
+  const internalCursor = '?before=' + stored[0].id;
+  const missing = await call(history, { actor: assigned, query: '?before=missing' });
+  const hidden = await call(history, { actor: assigned, query: internalCursor });
+  assert.equal(missing.status, 404);
+  assert.equal(hidden.status, 404);
+  assert.deepEqual(await hidden.json(), await missing.json());
+  assert.equal((await call(history, { actor: other })).status, 404);
+  assert.equal((await call(history)).status, 401);
+});
 
 test('an accepted reminder with a failed sent write is never resubmitted after a rename', async t => {
   const state = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
