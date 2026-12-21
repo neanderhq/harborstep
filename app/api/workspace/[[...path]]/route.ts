@@ -1,7 +1,8 @@
 import { after, NextRequest, NextResponse } from 'next/server';
 import { apply, AppError, evidenceFor, field, projectFor, snapshot, unconfirmedReminders } from '../../../../lib/workflow';
 import type { Actor, Lead } from '../../../../lib/workflow';
-import { cookieOptions, destination, equal, redeemSignInLink, sendSignInLink, session, sessionCookie, sessionSeconds, sessionValue } from '../../../../lib/identity';
+import { cookieOptions, destination, equal, redeemSignInLink, revokeSession, sendSignInLink, session, sessionCookie, sessionSeconds, sessionValue } from '../../../../lib/identity';
+import type { Identity } from '../../../../lib/identity';
 import { change, invitationDelivery, objectKey, origin, read, readObject, saveEvidence } from '../../../../lib/services';
 import { ensureReminderSchedule, runReminders, schedulerAuthorization } from '../../../../lib/reminders';
 
@@ -17,13 +18,13 @@ function handleError(error: unknown) {
   return json({ error: 'Harborstep could not finish the request. Try again.' }, 502);
 }
 
-function identity(request: NextRequest) {
-  const value = session(request.cookies.get(sessionCookie)?.value);
+async function identity(request: NextRequest) {
+  const value = await session(request.cookies.get(sessionCookie)?.value);
   if (!value) throw new AppError(401, 'Sign in to open Harborstep.');
   return value;
 }
 
-function withRole(value: ReturnType<typeof identity>, leads: Lead[]): Actor {
+function withRole(value: Identity, leads: Lead[]): Actor {
   const lead = leads.find(item => item.email === value.email && item.subject === value.subject);
   return { ...value, name: lead?.name ?? value.name, lead: Boolean(lead) };
 }
@@ -45,7 +46,7 @@ function redirect(url: URL) {
 }
 
 async function evidenceUpload(request: NextRequest, projectId: string, taskId: string) {
-  const user = identity(request);
+  const user = await identity(request);
   const visibility = request.headers.get('x-evidence-visibility') === 'lead' ? 'lead' : 'customer';
   const key = request.headers.get('x-evidence-key');
   if (key !== null && !/^[a-zA-Z0-9_-]{1,64}$/.test(key)) throw new AppError(400, 'Choose the file again.');
@@ -70,7 +71,7 @@ export async function GET(request: NextRequest, { params }: Context) {
       target.searchParams.set('signin', 'start');
       return redirect(target);
     }
-    const user = identity(request);
+    const user = await identity(request);
     const { state, leads } = await read();
     const actor = withRole(user, leads);
     if (!path.length) {
@@ -129,17 +130,18 @@ export async function POST(request: NextRequest, { params }: Context) {
     if (path.join('/') === 'auth/redeem') {
       const user = await redeemSignInLink(await readAction(request));
       const response = json({ signedIn: true, destination: destination(request.nextUrl.searchParams).href });
-      response.cookies.set(sessionCookie, sessionValue(user), { ...cookieOptions, maxAge: sessionSeconds });
+      response.cookies.set(sessionCookie, await sessionValue(user), { ...cookieOptions, maxAge: sessionSeconds });
       return response;
     }
     if (path.join('/') === 'auth/logout') {
+      await revokeSession(request.cookies.get(sessionCookie)?.value);
       const response = json({ signedOut: true });
       response.cookies.set(sessionCookie, '', { ...cookieOptions, maxAge: 0 });
       return response;
     }
     if (path[0] === 'evidence' && path.length === 3) return await evidenceUpload(request, path[1], path[2]);
     if (path.length) throw notFound();
-    const user = identity(request);
+    const user = await identity(request);
     const input = await readAction(request);
     const result = await change((state, leads) => {
       const actor = withRole(user, leads);

@@ -53,10 +53,10 @@ async function workspaceRoute() {
   try {
     const { GET, POST } = await import(pathToFileURL(routePath).href);
     const { NextRequest, afterTasks } = await import(fixture);
-    const call = (path, { query = '', actor, headers, data } = {}) => {
+    const call = async (path, { query = '', actor, headers, data } = {}) => {
       const request = new NextRequest(appOrigin + '/api/workspace/' + path + query, {
         method: data ? 'POST' : 'GET',
-        headers: { Origin: appOrigin, ...(actor && { Cookie: '__Host-harborstep=' + sessionValue(actor) }), ...headers },
+        headers: { Origin: appOrigin, ...(actor && { Cookie: '__Host-harborstep=' + await sessionValue(actor) }), ...headers },
         body: data && JSON.stringify(data),
       });
       return (data ? POST : GET)(request, { params: Promise.resolve({ path: path ? path.split('/') : [] }) });
@@ -118,7 +118,28 @@ function publisherMount(t, callbacks) {
   return helper;
 }
 
-function mailFixture(t, workspace, { beforeSave, afterSave, send, storage, roster = [lead] } = {}) {
+function sessionQueries({ beforeRevoke } = {}) {
+  const active = new Map();
+  return (query, [id, expires]) => {
+    if (query.includes('INSERT INTO harborstep_sessions')) {
+      for (const [key, deadline] of active) {
+        if (deadline <= Date.now()) active.delete(key);
+      }
+      assert.ok(!active.has(id));
+      active.set(id, expires);
+    } else if (query.startsWith('SELECT id FROM harborstep_sessions')) {
+      return { rows: active.get(id) > Date.now() ? [{ id }] : [] };
+    } else if (query.startsWith('DELETE FROM harborstep_sessions')) {
+      beforeRevoke?.();
+      active.delete(id);
+    } else {
+      assert.fail('Unexpected session statement');
+    }
+    return { rows: [] };
+  };
+}
+
+function mailFixture(t, workspace, { beforeSave, afterSave, send, storage, beforeRevoke, roster = [lead] } = {}) {
   environment(t);
   let revision = 0;
   let state = structuredClone(workspace);
@@ -146,7 +167,9 @@ function mailFixture(t, workspace, { beforeSave, afterSave, send, storage, roste
     assert.ok(storage, 'An unexpected integration attempted to use fetch.');
     return storage(String(url), options);
   });
+  const sessions = sessionQueries({ beforeRevoke });
   t.mock.method(Pool.prototype, 'query', async (query, params) => {
+    if (query.includes('harborstep_sessions')) return sessions(query, params);
     if (query.startsWith('SELECT')) {
       return { rows: [{ revision: String(revision), data: JSON.stringify(state), leads: JSON.stringify(roster) }] };
     }
@@ -999,7 +1022,9 @@ test('publisher claim requires a verified managed tenant account and signs a dis
   let publisherExchanges = 0;
   let claimsWritten = 0;
   const fixtureState = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
+  const sessions = sessionQueries();
   t.mock.method(Pool.prototype, 'query', async (query, values) => {
+    if (query.includes('harborstep_sessions')) return sessions(query, values);
     if (query.startsWith('SELECT')) {
       return { rows: [{ data: JSON.stringify(fixtureState), revision: '0', leads: JSON.stringify(roster) }] };
     }
@@ -1071,7 +1096,7 @@ test('publisher claim requires a verified managed tenant account and signs a dis
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), { signedIn: true, destination: appOrigin + '/' + query });
   const cookie = response.cookies.get('__Host-harborstep').value;
-  const first = session(cookie);
+  const first = await session(cookie);
   const opened = await call('projects/project', { headers: { Cookie: '__Host-harborstep=' + cookie } });
   assert.equal(opened.status, 200);
   assert.equal((await opened.json()).tasks[0].id, 'task');
@@ -1080,8 +1105,8 @@ test('publisher claim requires a verified managed tenant account and signs a dis
   assert.equal(roster.length, 1);
   assert.equal(roster[0].subject, first.subject);
   assert.notEqual(first.subject, outsider.subject);
-  assert.deepEqual(session(sessionValue(first)), first);
-  assert.equal(session(sessionValue(first) + 'changed'), undefined);
+  assert.deepEqual(await session(await sessionValue(first)), first);
+  assert.equal(await session(cookie + 'changed'), undefined);
 });
 
 test('auth links preserve only safe same-origin destinations', () => {
@@ -1091,6 +1116,47 @@ test('auth links preserve only safe same-origin destinations', () => {
   assert.deepEqual(readSignInLink('https://fixture.example/?link=' + encodeURIComponent(link), appOrigin),
     { code: 'fixture-code', query: 'invite=fixture' });
   assert.equal(readSignInLink(link, 'https://elsewhere.example'), undefined);
+});
+
+test('logout revokes workspace reads and writes for only the signed-out session', async t => {
+  const state = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
+  let databaseAvailable = false;
+  const fixture = mailFixture(t, state, {
+    beforeRevoke() {
+      if (!databaseAvailable) throw new Error('Session fixture unavailable');
+    },
+  });
+  const { call } = await workspaceRoute();
+  const first = { Cookie: '__Host-harborstep=' + await sessionValue(lead) };
+  const second = { Cookie: '__Host-harborstep=' + await sessionValue(lead) };
+  assert.ok(first.Cookie !== second.Cookie);
+  assert.equal((await call('projects/project', { headers: first })).status, 200);
+  assert.equal((await call('projects/project', { headers: second })).status, 200);
+
+  const failed = await call('auth/logout', { headers: first, data: {} });
+  assert.equal(failed.status, 502);
+  assert.equal(failed.headers.has('set-cookie'), false);
+  assert.equal((await call('projects/project', { headers: first })).status, 200);
+  databaseAvailable = true;
+
+  const logout = () => call('auth/logout', { headers: first, data: {} });
+  const signedOut = await logout();
+  assert.equal(signedOut.status, 200);
+  assert.deepEqual(await signedOut.json(), { signedOut: true });
+  assert.equal(signedOut.cookies.get('__Host-harborstep').maxAge, 0);
+  assert.equal((await logout()).status, 200);
+
+  const comment = { action: 'comment', project: 'project', task: 'task', text: 'Fixture comment' };
+  assert.equal((await call('projects/project', { headers: first })).status, 401);
+  assert.equal((await call('', { headers: first })).status, 401);
+  assert.equal((await call('', { headers: first, data: comment })).status, 401);
+  assert.equal((await call('evidence/project/task/file', { headers: first })).status, 401);
+  assert.equal((await call('evidence/project/task', { headers: first, data: {} })).status, 401);
+  assert.deepEqual(fixture.workspace().projects[0].tasks[0].comments, []);
+
+  assert.equal((await call('projects/project', { headers: second })).status, 200);
+  assert.equal((await call('', { headers: second, data: comment })).status, 200);
+  assert.equal(fixture.workspace().projects[0].tasks[0].comments[0].text, comment.text);
 });
 
 test('fresh contacts can sign in before an invitation expires or is superseded', async t => {
@@ -1216,7 +1282,7 @@ test('lead redemption establishes the original session before Scheduler and a la
   assert.deepEqual(await response.json(), { signedIn: true, destination: appOrigin + '/' + destination });
   const cookie = response.cookies.get('__Host-harborstep').value;
   const headers = { Cookie: '__Host-harborstep=' + cookie };
-  assert.equal(session(cookie).subject, subject);
+  assert.equal((await session(cookie)).subject, subject);
   const opened = await call('', { headers });
   assert.equal(opened.status, 200);
   assert.equal((await opened.json()).actor.lead, true);
