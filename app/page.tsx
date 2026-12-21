@@ -558,7 +558,7 @@ export default function Home() {
     } catch (failure) {
       if (failure instanceof DOMException && failure.name === 'TimeoutError') {
         setRefreshAfterSave(true);
-        setError('Harborstep could not confirm the change. Check your workspace before retrying.');
+        setError('Customer Onboarding could not confirm the change. Check your workspace before retrying.');
       } else {
         setError(message(failure));
       }
@@ -632,7 +632,7 @@ export default function Home() {
     setSignInError('');
     setSignInStatus('');
     if (pasted && !link) {
-      setSignInError('Use a sign-in link for this Harborstep workspace.');
+      setSignInError('Use a sign-in link for this Customer Onboarding workspace.');
       return;
     }
     setSignInPending(true);
@@ -669,14 +669,14 @@ export default function Home() {
 
   if (!data || session !== 'in' || signInForm) {
     return <main className="welcome">
-      <div className="brand"><Logo /> Harborstep</div>
+      <div className="brand"><Logo /> Customer Onboarding</div>
       <section className="surface welcome-card">
         <span className="welcome-icon"><Icon name="projects" /></span>
         <h1>Customer onboarding</h1>
         <p>Open your onboarding workspace to coordinate milestones, tasks and evidence.</p>
         {signInFeedback}
         {error && <p className="notice danger" role="alert">{error}</p>}
-        {(session === 'out' || failedSignIn) && !signInForm && <a className="button primary" href={query.size ? loginLink + '&switch=1' : loginLink}>Sign in to Harborstep</a>}
+        {(session === 'out' || failedSignIn) && !signInForm && <a className="button primary" href={query.size ? loginLink + '&switch=1' : loginLink}>Sign in to Customer Onboarding</a>}
         {signInForm && <form onSubmit={signIn}>
           <label>Email address<input name="email" type="email" autoComplete="email" required maxLength={254} disabled={signInPending} /></label>
           {!signInCode && <label>Sign-in link (if you have one)<input name="link" type="url" autoComplete="off" disabled={signInPending} /></label>}
@@ -705,7 +705,7 @@ export default function Home() {
         <button className="logo-button" title="Expand navigation" onClick={() => setCollapsed(false)} aria-label="Expand navigation">
           <Logo /><span className="expand-icon"><Icon name="menu" /></span>
         </button> : <Logo />}
-        <span className="brand-label">Harborstep</span></div>
+        <span className="brand-label">Customer Onboarding</span></div>
       <nav aria-label="Workspace" tabIndex={-1} ref={workspaceNav} onKeyDown={event => {
         if (mobile && event.key === 'Escape') closeMobileNavigation();
       }}>

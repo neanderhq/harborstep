@@ -264,7 +264,7 @@ test('outbound payloads match HTML and text destinations and escape project cont
     const invitation = to[0] === recipient;
     assert.deepEqual(to, [invitation ? recipient : former]);
     assert.equal(from, 'Harborstep <mail@example.test>');
-    assert.match(subject, /^Harborstep · .+/);
+    assert.match(subject, /^Customer Onboarding · .+/);
     const label = invitation ? 'Open invitation' : 'Open task';
     const target = new URL('/', appOrigin);
     target.search = invitation ? new URLSearchParams({ invite: token }) : new URLSearchParams({ project: 'project', task: 'task' });
@@ -302,7 +302,7 @@ test('an expired delivered invitation gets a numbered replacement with matching 
   destination.searchParams.set('invite', replacementToken);
   assert.deepEqual(payload.to, [recipient.email]);
   assert.equal(payload.from, 'Harborstep <mail@example.test>');
-  assert.equal(payload.subject, `Harborstep · Updated onboarding invitation 1 for ${longName}`);
+  assert.equal(payload.subject, `Customer Onboarding · Updated onboarding invitation 1 for ${longName}`);
   assert.ok(payload.text.includes('Open invitation: ' + destination.href));
   assert.ok(payload.html.includes(`href="${destination.href}">Open invitation</a>`));
   assert.equal(await change(state => apply(state, recipient, { action: 'redeem', token: replacementToken }, [lead])),
@@ -735,7 +735,7 @@ test('an invitation replaced during provider acceptance reports supersession and
   const release = Promise.withResolvers();
   const fixture = mailFixture(t, state, {
     async send(payload) {
-      if (payload.subject === `Harborstep · Your onboarding invitation for ${longName}`) {
+      if (payload.subject === `Customer Onboarding · Your onboarding invitation for ${longName}`) {
         atProvider.resolve();
         await release.promise;
       }
@@ -759,7 +759,7 @@ test('an invitation replaced during provider acceptance reports supersession and
     assert.equal(await firstDelivery, 'superseded');
   }
   assert.deepEqual([...fixture.accepted.values()].map(body => JSON.parse(body).subject), [
-    `Harborstep · Updated onboarding invitation 1 for ${longName}`, `Harborstep · Your onboarding invitation for ${longName}`,
+    `Customer Onboarding · Updated onboarding invitation 1 for ${longName}`, `Customer Onboarding · Your onboarding invitation for ${longName}`,
   ]);
   const replacement = JSON.parse([...fixture.accepted.values()][0]);
   assert.match(replacement.text, new RegExp('invite=' + secondToken));
@@ -818,7 +818,7 @@ test('replacement emails distinguish two projects with different update numbers 
   await send(cedar);
   for (const [project, update] of [[cedar, 2], [vale, 1]]) {
     const { token, subject, to, html, text } = await send(project);
-    assert.equal(subject, `Harborstep · Updated onboarding invitation ${update} for ${project.name}`);
+    assert.equal(subject, `Customer Onboarding · Updated onboarding invitation ${update} for ${project.name}`);
     assert.deepEqual(to, [recipient.email]);
     for (const body of [html, text]) {
       assert.ok(body.replaceAll('<wbr>', '').includes(project.name));
