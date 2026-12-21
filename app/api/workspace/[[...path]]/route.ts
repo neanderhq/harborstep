@@ -1,5 +1,5 @@
 import { after, NextRequest, NextResponse } from 'next/server';
-import { apply, AppError, evidenceFor, field, projectFor, snapshot, unconfirmedReminders } from '../../../../lib/workflow';
+import { apply, AppError, commentPage, evidenceFor, field, projectFor, snapshot, taskFor, unconfirmedReminders } from '../../../../lib/workflow';
 import type { Actor, Lead } from '../../../../lib/workflow';
 import { cookieOptions, destination, equal, redeemSignInLink, revokeSession, sendSignInLink, session, sessionCookie, sessionSeconds, sessionValue } from '../../../../lib/identity';
 import type { Identity } from '../../../../lib/identity';
@@ -104,6 +104,11 @@ export async function GET(request: NextRequest, { params }: Context) {
       projectFor(state, actor, path[1]);
       const data = snapshot(state, actor, leads);
       return json(data.projects.find(project => project.id === path[1]));
+    }
+    if (path[0] === 'projects' && path[2] === 'tasks' && path[4] === 'comments' && path.length === 5) {
+      const task = taskFor(projectFor(state, actor, path[1]), actor, path[3]);
+      const before = request.nextUrl.searchParams.get('before');
+      return json(commentPage(task, actor, before === null ? undefined : field(before, 'a comment cursor')));
     }
     throw notFound();
   } catch (error) { return handleError(error); }

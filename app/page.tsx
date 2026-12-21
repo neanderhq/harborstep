@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { readSignInLink } from '../lib/sign-in-link';
-import type { Plan, PlanTask, snapshot } from '../lib/workflow';
+import type { commentPage, Plan, PlanTask, snapshot } from '../lib/workflow';
 
 type Data = ReturnType<typeof snapshot>;
 type Project = Data['projects'][number];
@@ -227,6 +227,52 @@ function TaskEditor({ task, project, options, run, pending, close }: {
   </form>;
 }
 
+function CommentHistory({ projectId, task, contactAudience }: { projectId: string; task: Task; contactAudience?: string }) {
+  const [older, setOlder] = useState<ReturnType<typeof commentPage>>();
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const title = useRef<HTMLHeadingElement>(null);
+  const { comments, olderCommentsBefore } = older ?? task;
+
+  async function loadOlder() {
+    if (!olderCommentsBefore || loading) return;
+    setLoading(true);
+    setError('');
+    try {
+      const path = `/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(task.id)}/comments`;
+      const query = new URLSearchParams({ before: olderCommentsBefore });
+      setOlder(await request<ReturnType<typeof commentPage>>(path + '?' + query, { signal: AbortSignal.timeout(refreshInterval) }));
+      title.current?.focus();
+    } catch (failure) {
+      if (message(failure) === 'signed-out' || (failure instanceof RequestError && failure.status === 404)) {
+        setOlder(undefined);
+      }
+      setError('Could not load older comments. Try again.');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  return <>
+    <h3 ref={title} tabIndex={-1}>Comments</h3>
+    {contactAudience && <p className="muted" id="comment-audience">{contactAudience}</p>}
+    {comments.length ? <ul className="comments">{comments.map(comment => <li key={comment.id}>
+      <strong>{comment.author}</strong> <small>{displayDate(comment.at)} · {comment.visibility === 'lead' ? 'Internal only' : 'Shared with assigned contact'}</small><p>{comment.text}</p>
+    </li>)}</ul> : <p className="muted">No comments yet.</p>}
+    {(olderCommentsBefore || older) && <div className="inline-actions">
+      {olderCommentsBefore && <button type="button" aria-disabled={loading} onClick={() => void loadOlder()}>Older comments</button>}
+      {older && <button type="button" aria-disabled={loading} onClick={() => {
+        if (loading) return;
+        setOlder(undefined);
+        setError('');
+        title.current?.focus();
+      }}>Latest comments</button>}
+    </div>}
+    {loading && <p className="muted" role="status">Loading older comments…</p>}
+    {error && <p className="notice" role="alert">{error}</p>}
+  </>;
+}
+
 function TaskDetail({ project, task, data, run, upload, pending, expired }: {
   project: Project; task: Task; data: Data; run: Run; expired: boolean;
   upload: (project: string, task: string, file: File, visibility: string, key: string) => Promise<boolean>; pending: boolean;
@@ -234,6 +280,7 @@ function TaskDetail({ project, task, data, run, upload, pending, expired }: {
   const [editing, setEditing] = useState(false);
   const [file, setFile] = useState<File>();
   const [text, setText] = useState('');
+  const [commentHistoryVersion, setCommentHistoryVersion] = useState(0);
   const detailTitle = useRef<HTMLHeadingElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const evidenceKey = useRef('');
@@ -302,11 +349,8 @@ function TaskDetail({ project, task, data, run, upload, pending, expired }: {
         </form>
       </div>
       <div className="detail-section">
-        <h3>Comments</h3>
-        {!data.actor.lead && <p className="muted" id="comment-audience">{contactAudience}</p>}
-        {task.comments.length ? <ul className="comments">{task.comments.map(comment => <li key={comment.id}>
-          <strong>{comment.author}</strong> <small>{displayDate(comment.at)} · {comment.visibility === 'lead' ? 'Internal only' : 'Shared with assigned contact'}</small><p>{comment.text}</p>
-        </li>)}</ul> : <p className="muted">No comments yet.</p>}
+        <CommentHistory key={JSON.stringify([data.actor.email, data.actor.lead, commentHistoryVersion])} projectId={project.id}
+          task={task} contactAudience={data.actor.lead ? undefined : contactAudience} />
         <form className="comment-form" key={String(data.actor.lead)} onSubmit={async event => {
           event.preventDefault();
           const target = event.currentTarget;
@@ -316,6 +360,7 @@ function TaskDetail({ project, task, data, run, upload, pending, expired }: {
             target.reset();
             setText('');
             commentKey.current = '';
+            setCommentHistoryVersion(version => version + 1);
           }
         }}>
           {data.actor.lead && <label>Comment audience<select name="visibility">
