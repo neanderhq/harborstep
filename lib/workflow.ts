@@ -373,7 +373,7 @@ function checkReminderHandoff(state: Workspace, project: string, task: string, n
     throw new AppError(409, 'A reminder is being sent. Retry the reassignment after the handoff finishes.');
   }
   if (unresolved.some(item => item.reminderAttemptedAt)) {
-    throw new AppError(409, 'Reminder delivery is unconfirmed. Ask a Customer Onboarding operator to reconcile it before reassigning.');
+    throw new AppError(409, 'Reminder delivery is unconfirmed. Ask a Neander Customer Onboarding operator to reconcile it before reassigning.');
   }
 }
 

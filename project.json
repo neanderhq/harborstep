@@ -1,6 +1,6 @@
 {
   "slug": "harborstep",
-  "name": "Customer Onboarding",
+  "name": "Neander Customer Onboarding",
   "lifecycle": "clone_lab",
   "initialRepositoryVisibility": "private",
   "deliveryAccepted": false,

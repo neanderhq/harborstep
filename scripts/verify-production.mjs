@@ -75,7 +75,7 @@ try {
   ]);
   assert.equal((await workspaceRequest.response())?.status(), 401);
   assert.equal(await page.title(),project.name);await page.getByRole('heading',{name:'Customer onboarding'}).waitFor();
-  const signIn=page.getByRole('link',{name:'Sign in to Customer Onboarding'});
+  const signIn=page.getByRole('link',{name:'Sign in to Neander Customer Onboarding'});
   await signIn.waitFor();
   await page.keyboard.press('Tab');
   assert.equal(await signIn.evaluate(link=>link===document.activeElement),true);

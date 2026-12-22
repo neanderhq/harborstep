@@ -1,7 +1,7 @@
 contract_version: 1
 minimum_neander_release: "2026.12.1796554755"
 id: harborstep
-title: Customer Onboarding
+title: Neander Customer Onboarding
 description: >-
   Launch customer onboarding projects from reusable plans. Coordinate due dates,
   dependencies and go-live as a lead while invited contacts complete their

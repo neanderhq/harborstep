@@ -448,7 +448,7 @@ test('failed sign-in feedback and retry links survive with or without a workspac
       const page = await session(t, workspace(), actor);
       await page.goto(origin + '/?signin=failed&' + destination);
       await expect(page.getByRole('main').getByRole('alert')).toContainText('Sign-in could not finish');
-      const action = page.getByRole('link', { name: actor ? 'Retry sign-in' : 'Sign in to Customer Onboarding' });
+      const action = page.getByRole('link', { name: actor ? 'Retry sign-in' : 'Sign in to Neander Customer Onboarding' });
       assert.equal(await action.getAttribute('href'), '/api/workspace/auth/login?' + destination + (actor ? '' : '&switch=1'));
       await action.click();
       await expect(page).toHaveURL(origin + '/?' + destination);
@@ -474,7 +474,7 @@ test('managed sign-in preserves a pending invitation through email-link redempti
     return route.fulfill({ json: url.pathname.endsWith('/redeem') ? { destination: origin + destination } : { accepted: true } });
   });
   await page.goto(origin + destination + '&signin=failed');
-  await page.getByRole('link', { name: 'Sign in to Customer Onboarding' }).click();
+  await page.getByRole('link', { name: 'Sign in to Neander Customer Onboarding' }).click();
   await page.getByLabel('Email address').fill(contact.email);
   await page.getByRole('button', { name: 'Continue', exact: true }).click();
   await expect(page.getByRole('status')).toContainText('receive a sign-in link');
@@ -514,7 +514,7 @@ test('a signed-out contact gets recovery guidance on an expired invitation and c
     return route.fulfill({ json: { accepted: true } });
   });
   await page.goto(origin + '/?invite=' + expired);
-  await page.getByRole('link', { name: 'Sign in to Customer Onboarding' }).click();
+  await page.getByRole('link', { name: 'Sign in to Neander Customer Onboarding' }).click();
   await page.getByLabel('Email address').fill(contact.email);
   await page.getByRole('button', { name: 'Continue', exact: true }).press('Enter');
   const guidance = page.getByRole('status');
@@ -625,7 +625,7 @@ test('switching accounts from a phone reminder opens the original task', async t
       await page.getByLabel('Account for Contact').click();
       await page.getByRole('button', { name: 'Sign out' }).click();
       await expect(page).toHaveURL(address);
-      const signIn = page.getByRole('link', { name: 'Sign in to Customer Onboarding' });
+      const signIn = page.getByRole('link', { name: 'Sign in to Neander Customer Onboarding' });
       await expect(signIn).toHaveAttribute('href', /[&?]switch=1$/);
       await signIn.click();
     } else {
