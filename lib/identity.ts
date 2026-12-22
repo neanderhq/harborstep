@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { isAbsolute, join } from 'node:path';
 import { AppError, digest, email, field } from './workflow.ts';
 import { change, origin, read, setting, sql } from './services.ts';
@@ -35,21 +35,38 @@ function tenantSubject(uid: string) {
   return 'identity-platform:' + digest(JSON.stringify([projectId, tenantId, uid]));
 }
 
-export function sessionValue(identity: Identity) {
-  const value = Buffer.from(JSON.stringify({ identity, expires: Date.now() + sessionSeconds * 1000 })).toString('base64url');
-  return value + '.' + sign('managed-session', value);
+export async function sessionValue(identity: Identity) {
+  const id = randomUUID();
+  const expires = Date.now() + sessionSeconds * 1000;
+  const value = Buffer.from(JSON.stringify({ id, identity, expires })).toString('base64url');
+  const cookie = value + '.' + sign('managed-session', value);
+  await sql(`WITH expired AS (DELETE FROM harborstep_sessions WHERE expires_at <= now())
+    INSERT INTO harborstep_sessions (id, expires_at) VALUES ($1, $2)`, [id, new Date(expires)]);
+  return cookie;
 }
 
-export function session(cookie: string | undefined) {
+function sessionDetails(cookie: string | undefined) {
   if (!cookie) return;
   const [value, signature, extra] = cookie.split('.');
   if (!value || !signature || extra !== undefined || !equal(sign('managed-session', value), signature)) return;
   try {
-    const { identity, expires } = JSON.parse(Buffer.from(value, 'base64url').toString()) as {
-      identity: Identity; expires: number;
+    const details = JSON.parse(Buffer.from(value, 'base64url').toString()) as {
+      id?: string; identity: Identity; expires: number;
     };
-    if (expires > Date.now()) return identity;
+    if (details.id && details.expires > Date.now()) return details;
   } catch { /* Treat invalid cookies as signed out. */ }
+}
+
+export async function session(cookie: string | undefined) {
+  const details = sessionDetails(cookie);
+  if (!details) return;
+  const active = await sql('SELECT id FROM harborstep_sessions WHERE id = $1 AND expires_at > now()', [details.id]);
+  if (active.rows.length) return details.identity;
+}
+
+export async function revokeSession(cookie: string | undefined) {
+  const details = sessionDetails(cookie);
+  if (details) await sql('DELETE FROM harborstep_sessions WHERE id = $1', [details.id]);
 }
 
 export function destination(parameters: URLSearchParams) {

@@ -13,7 +13,7 @@ import { destination, redeemSignInLink, sendSignInLink, session, sessionValue } 
 import { readSignInLink } from '../lib/sign-in-link.ts';
 import { ensureReminderSchedule, runReminders, schedulerAuthorization } from '../lib/reminders.ts';
 import { handler } from '../lambda/reminders.mjs';
-import { apply, digest, projectFor, queueReminders, reconcileReminder, seedTemplate, snapshot, taskFor } from '../lib/workflow.ts';
+import { apply, commentPageSize, digest, projectFor, queueReminders, reconcileReminder, seedTemplate, snapshot, taskCommentLimit, taskFor } from '../lib/workflow.ts';
 
 const appOrigin = 'https://harborstep.example.test';
 const { Bucket, File } = createRequire(import.meta.url)('@google-cloud/storage');
@@ -53,11 +53,11 @@ async function workspaceRoute() {
   try {
     const { GET, POST } = await import(pathToFileURL(routePath).href);
     const { NextRequest, afterTasks } = await import(fixture);
-    const call = (path, { query = '', actor, headers, data, rawBody } = {}) => {
+    const call = async (path, { query = '', actor, headers, data, rawBody } = {}) => {
       const post = data !== undefined || rawBody !== undefined;
       const request = new NextRequest(appOrigin + '/api/workspace/' + path + query, {
         method: post ? 'POST' : 'GET',
-        headers: { Origin: appOrigin, ...(actor && { Cookie: '__Host-harborstep=' + sessionValue(actor) }), ...headers },
+        headers: { Origin: appOrigin, ...(actor && { Cookie: '__Host-harborstep=' + await sessionValue(actor) }), ...headers },
         body: rawBody ?? (data === undefined ? undefined : JSON.stringify(data)),
       });
       return (post ? POST : GET)(request, { params: Promise.resolve({ path: path ? path.split('/') : [] }) });
@@ -119,7 +119,28 @@ function publisherMount(t, callbacks) {
   return helper;
 }
 
-function mailFixture(t, workspace, { beforeSave, afterSave, send, storage, roster = [lead] } = {}) {
+function sessionQueries({ beforeRevoke } = {}) {
+  const active = new Map();
+  return (query, [id, expires]) => {
+    if (query.includes('INSERT INTO harborstep_sessions')) {
+      for (const [key, deadline] of active) {
+        if (deadline <= Date.now()) active.delete(key);
+      }
+      assert.ok(!active.has(id));
+      active.set(id, expires);
+    } else if (query.startsWith('SELECT id FROM harborstep_sessions')) {
+      return { rows: active.get(id) > Date.now() ? [{ id }] : [] };
+    } else if (query.startsWith('DELETE FROM harborstep_sessions')) {
+      beforeRevoke?.();
+      active.delete(id);
+    } else {
+      assert.fail('Unexpected session statement');
+    }
+    return { rows: [] };
+  };
+}
+
+function mailFixture(t, workspace, { beforeSave, afterSave, send, storage, beforeRevoke, roster = [lead] } = {}) {
   environment(t);
   let revision = 0;
   let state = structuredClone(workspace);
@@ -147,7 +168,9 @@ function mailFixture(t, workspace, { beforeSave, afterSave, send, storage, roste
     assert.ok(storage, 'An unexpected integration attempted to use fetch.');
     return storage(String(url), options);
   });
+  const sessions = sessionQueries({ beforeRevoke });
   t.mock.method(Pool.prototype, 'query', async (query, params) => {
+    if (query.includes('harborstep_sessions')) return sessions(query, params);
     if (query.startsWith('SELECT')) {
       return { rows: [{ revision: String(revision), data: JSON.stringify(state), leads: JSON.stringify(roster) }] };
     }
@@ -162,6 +185,81 @@ function mailFixture(t, workspace, { beforeSave, afterSave, send, storage, roste
   });
   return { accepted, requests, workspace: () => state };
 }
+
+test('workspace API caps stored comments and pages history for the authorized audience', async t => {
+  const assigned = { email: former, name: 'Assigned contact', subject: 'former' };
+  const other = { email: current, name: 'Other contact', subject: 'current' };
+  const workspace = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
+  const task = workspace.projects[0].tasks[0];
+  const at = '2026-01-01T00:00:00.000Z';
+  task.comments = Array.from({ length: taskCommentLimit - 1 }, (_, index) => ({
+    id: 'saved-' + index, author: lead.name, at, text: 'Saved note ' + index,
+    visibility: index % 2 === 0 ? 'lead' : 'customer',
+  }));
+  let writes = 0;
+  const fixture = mailFixture(t, workspace, { afterSave: () => { writes++; } });
+  const { call } = await workspaceRoute();
+  const data = { action: 'comment', project: project.id, task: task.id, text: 'Final note', creationKey: 'final-note' };
+  const history = `projects/${project.id}/tasks/${task.id}/comments`;
+  const get = async (path, actor, before) => {
+    const query = before === undefined ? '' : '?' + new URLSearchParams({ before });
+    const response = await call(path, { actor, query });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const initial = await get(history, assigned);
+
+  const candidates = [data, { ...data, creationKey: 'other-final-note' }];
+  const results = await Promise.all(candidates.map(data => call('', { actor: assigned, data })));
+  assert.deepEqual(results.map(response => response.status).sort(), [200, 409]);
+  const saved = structuredClone(fixture.workspace());
+  assert.equal(saved.projects[0].tasks[0].comments.length, taskCommentLimit);
+  assert.equal(writes, 1);
+  const rejected = await call('', { actor: assigned, data: { ...data, creationKey: 'over-limit' } });
+  assert.equal(rejected.status, 409);
+  assert.match((await rejected.json()).error, /comment limit/);
+  assert.equal(writes, 1);
+  assert.deepEqual(fixture.workspace(), saved);
+  const winning = candidates[results.findIndex(response => response.status === 200)];
+  assert.equal((await call('', { actor: assigned, data: winning })).status, 200);
+  assert.deepEqual(fixture.workspace(), saved);
+
+  const stored = saved.projects[0].tasks[0].comments;
+  const publicIds = stored.filter(comment => comment.visibility === 'customer').map(comment => comment.id);
+  const ids = page => page.comments.map(comment => comment.id);
+  const latest = await get(history, assigned);
+  assert.deepEqual(ids(latest), publicIds.slice(-commentPageSize));
+  assert.ok(latest.comments.every(comment => comment.visibility === 'customer' && !('creationRequest' in comment)));
+  const workspaceView = await get('', assigned);
+  const projectView = await get('projects/' + project.id, assigned);
+  for (const preview of [workspaceView.projects[0].tasks[0], projectView.tasks[0]]) {
+    assert.deepEqual(preview.comments, latest.comments);
+    assert.equal(preview.olderCommentsBefore, latest.olderCommentsBefore);
+  }
+
+  const previous = await get(history, assigned, initial.olderCommentsBefore);
+  assert.deepEqual(ids(previous), publicIds.slice(-2 * commentPageSize - 1, -commentPageSize - 1));
+  const seen = [];
+  for (let page = latest; ;) {
+    assert.ok(page.comments.length <= commentPageSize);
+    seen.unshift(...ids(page));
+    if (!page.olderCommentsBefore) break;
+    page = await get(history, assigned, page.olderCommentsBefore);
+  }
+  assert.deepEqual(seen, publicIds);
+
+  const leadPage = await get(history, lead);
+  assert.deepEqual(ids(leadPage), stored.slice(-commentPageSize).map(comment => comment.id));
+  assert.ok(leadPage.comments.some(comment => comment.visibility === 'lead'));
+  const internalCursor = '?before=' + stored[0].id;
+  const missing = await call(history, { actor: assigned, query: '?before=missing' });
+  const hidden = await call(history, { actor: assigned, query: internalCursor });
+  assert.equal(missing.status, 404);
+  assert.equal(hidden.status, 404);
+  assert.deepEqual(await hidden.json(), await missing.json());
+  assert.equal((await call(history, { actor: other })).status, 404);
+  assert.equal((await call(history)).status, 401);
+});
 
 test('an accepted reminder with a failed sent write is never resubmitted after a rename', async t => {
   const state = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
@@ -1156,7 +1254,9 @@ test('publisher claim requires a verified managed tenant account and signs a dis
   let publisherExchanges = 0;
   let claimsWritten = 0;
   const fixtureState = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
+  const sessions = sessionQueries();
   t.mock.method(Pool.prototype, 'query', async (query, values) => {
+    if (query.includes('harborstep_sessions')) return sessions(query, values);
     if (query.startsWith('SELECT')) {
       return { rows: [{ data: JSON.stringify(fixtureState), revision: '0', leads: JSON.stringify(roster) }] };
     }
@@ -1228,7 +1328,7 @@ test('publisher claim requires a verified managed tenant account and signs a dis
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), { signedIn: true, destination: appOrigin + '/' + query });
   const cookie = response.cookies.get('__Host-harborstep').value;
-  const first = session(cookie);
+  const first = await session(cookie);
   const opened = await call('projects/project', { headers: { Cookie: '__Host-harborstep=' + cookie } });
   assert.equal(opened.status, 200);
   assert.equal((await opened.json()).tasks[0].id, 'task');
@@ -1237,8 +1337,8 @@ test('publisher claim requires a verified managed tenant account and signs a dis
   assert.equal(roster.length, 1);
   assert.equal(roster[0].subject, first.subject);
   assert.notEqual(first.subject, outsider.subject);
-  assert.deepEqual(session(sessionValue(first)), first);
-  assert.equal(session(sessionValue(first) + 'changed'), undefined);
+  assert.deepEqual(await session(await sessionValue(first)), first);
+  assert.equal(await session(cookie + 'changed'), undefined);
 });
 
 test('auth links preserve only safe same-origin destinations', () => {
@@ -1248,6 +1348,55 @@ test('auth links preserve only safe same-origin destinations', () => {
   assert.deepEqual(readSignInLink('https://fixture.example/?link=' + encodeURIComponent(link), appOrigin),
     { code: 'fixture-code', query: 'invite=fixture' });
   assert.equal(readSignInLink(link, 'https://elsewhere.example'), undefined);
+});
+
+test('logout revokes workspace reads and writes for only the signed-out session', async t => {
+  const state = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
+  let databaseAvailable = false;
+  const fixture = mailFixture(t, state, {
+    beforeRevoke() {
+      if (!databaseAvailable) throw new Error('Session fixture unavailable');
+    },
+  });
+  const { objects } = evidenceStorageFixture(t);
+  const { call } = await workspaceRoute();
+  const first = { Cookie: '__Host-harborstep=' + await sessionValue(lead) };
+  const second = { Cookie: '__Host-harborstep=' + await sessionValue(lead) };
+  assert.ok(first.Cookie !== second.Cookie);
+  assert.equal((await call('projects/project', { headers: first })).status, 200);
+  assert.equal((await call('projects/project', { headers: second })).status, 200);
+
+  const failed = await call('auth/logout', { headers: first, data: {} });
+  assert.equal(failed.status, 502);
+  assert.equal(failed.headers.has('set-cookie'), false);
+  assert.equal((await call('projects/project', { headers: first })).status, 200);
+  databaseAvailable = true;
+
+  const logout = () => call('auth/logout', { headers: first, data: {} });
+  const signedOut = await logout();
+  assert.equal(signedOut.status, 200);
+  assert.deepEqual(await signedOut.json(), { signedOut: true });
+  assert.equal(signedOut.cookies.get('__Host-harborstep').maxAge, 0);
+  assert.equal((await logout()).status, 200);
+
+  const comment = { action: 'comment', project: 'project', task: 'task', text: 'Fixture comment' };
+  assert.equal((await call('projects/project', { headers: first })).status, 401);
+  assert.equal((await call('', { headers: first })).status, 401);
+  assert.equal((await call('', { headers: first, data: comment })).status, 401);
+  assert.equal((await call('evidence/project/task/file', { headers: first })).status, 401);
+  const upload = headers => call('evidence/project/task', {
+    headers: { ...headers, 'X-Evidence-Name': 'notes.txt', 'X-Evidence-Key': 'logout-regression' },
+    rawBody: new Uint8Array([1, 2, 3]),
+  });
+  assert.equal((await upload(first)).status, 401);
+  assert.equal(objects.size, 0);
+  assert.deepEqual(fixture.workspace().projects[0].tasks[0].comments, []);
+
+  assert.equal((await call('projects/project', { headers: second })).status, 200);
+  assert.equal((await call('', { headers: second, data: comment })).status, 200);
+  assert.equal(fixture.workspace().projects[0].tasks[0].comments[0].text, comment.text);
+  assert.equal((await upload(second)).status, 201);
+  assert.equal(objects.size, 1);
 });
 
 test('fresh contacts can sign in before an invitation expires or is superseded', async t => {
@@ -1373,7 +1522,7 @@ test('lead redemption establishes the original session before Scheduler and a la
   assert.deepEqual(await response.json(), { signedIn: true, destination: appOrigin + '/' + destination });
   const cookie = response.cookies.get('__Host-harborstep').value;
   const headers = { Cookie: '__Host-harborstep=' + cookie };
-  assert.equal(session(cookie).subject, subject);
+  assert.equal((await session(cookie)).subject, subject);
   const opened = await call('', { headers });
   assert.equal(opened.status, 200);
   assert.equal((await opened.json()).actor.lead, true);

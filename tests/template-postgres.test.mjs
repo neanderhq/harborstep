@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { Client } from 'pg';
+import { revokeSession, session, sessionValue } from '../lib/identity.ts';
 import { verifyFreshWorkspace } from '../scripts/staging-evidence.mjs';
 import { freePort } from '../scripts/test-server.mjs';
 
@@ -87,6 +88,36 @@ test('the declared seed command migrates and safely retries on isolated PostgreS
     await initialize();
     assert.deepEqual(await workspace(), { ...baseline, plans: [{ ...baseline.plans[0], name: 'Saved edit' }] });
 
+    // Replay the session migration against a database already on the preceding revision.
+    await database.query(`DROP TABLE harborstep_sessions;
+      DELETE FROM __drizzle_migrations WHERE created_at = (SELECT max(created_at) FROM __drizzle_migrations)`);
+    await initialize();
+    assert.equal((await workspace()).plans[0].name, 'Saved edit');
+
+    const previousDatabase = process.env.DATABASE_URL;
+    const previousSecret = process.env.HARBORSTEP_SESSION_SECRET;
+    process.env.DATABASE_URL = url.href;
+    process.env.HARBORSTEP_SESSION_SECRET = 'fictional-postgres-session-fixture-key';
+    try {
+      const identity = { email: 'session@example.invalid', name: 'Fixture', subject: 'fixture-session' };
+      const first = await sessionValue(identity);
+      const second = await sessionValue(identity);
+      assert.deepEqual(await session(first), identity);
+      await revokeSession(first);
+      assert.equal(await session(first), undefined);
+      assert.deepEqual(await session(second), identity);
+
+      await database.query("UPDATE harborstep_sessions SET expires_at = now() - interval '1 second'");
+      assert.equal(await session(second), undefined);
+      assert.deepEqual(await session(await sessionValue(identity)), identity);
+      assert.equal((await database.query('SELECT id FROM harborstep_sessions')).rowCount, 1);
+    } finally {
+      if (previousDatabase === undefined) delete process.env.DATABASE_URL;
+      else process.env.DATABASE_URL = previousDatabase;
+      if (previousSecret === undefined) delete process.env.HARBORSTEP_SESSION_SECRET;
+      else process.env.HARBORSTEP_SESSION_SECRET = previousSecret;
+    }
+
     const publisherClaims = await database.query(`
       INSERT INTO harborstep_leads (email, name, subject, first_publisher)
       VALUES ('first@example.invalid', 'First publisher', 'first', true),
@@ -99,6 +130,7 @@ test('the declared seed command migrates and safely retries on isolated PostgreS
     // Recreate the pre-UID schema in the same isolated database and exercise the upgrade.
     await database.query(`
       DROP TABLE __drizzle_migrations;
+      DROP TABLE harborstep_sessions;
       DROP TABLE harborstep_leads;
       CREATE TABLE harborstep_leads (email text PRIMARY KEY, name text NOT NULL);
       INSERT INTO harborstep_leads VALUES ('lead@example.invalid', 'Fictional lead');
