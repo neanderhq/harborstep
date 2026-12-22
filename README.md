@@ -61,7 +61,7 @@ See the [release procedure](docs/acceptance.md) for source publication.
 
 ## Layout
 
-- `app/`: Harborstep UI and HTTP routes.
+- `app/`: Neander Customer Onboarding UI and HTTP routes.
 - `lib/`: onboarding workflow, authorization and managed service adapters.
 - `drizzle/`: explicit PostgreSQL migration and journal.
 - `.github/`: CI, CODEOWNERS and PR checklist.
