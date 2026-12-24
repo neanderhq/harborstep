@@ -179,3 +179,6 @@ progress::-moz-progress-bar { background: var(--blue-start); border-radius: 999p
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none; scroll-behavior: auto; }
 }
+
+/* Product identity */
+.logo { background: #184e43; color: #fff; }
