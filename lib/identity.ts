@@ -18,7 +18,7 @@ export function equal(left: string, right: string) {
 
 export function sign(purpose: string, value: string) {
   const key = setting('HARBORSTEP_SESSION_SECRET');
-  if (Buffer.byteLength(key) < 32) throw new AppError(503, 'Harborstep setup is incomplete.');
+  if (Buffer.byteLength(key) < 32) throw new AppError(503, 'Neander Customer Onboarding setup is incomplete.');
   return createHmac('sha256', key).update(purpose + '\0' + value).digest('base64url');
 }
 

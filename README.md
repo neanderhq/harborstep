@@ -1,6 +1,6 @@
-# Harborstep
+# Neander Customer Onboarding
 
-Harborstep manages customer onboarding from reusable plans to go-live. Internal leads coordinate deadlines and dependencies. Invited contacts complete assigned work and share private evidence.
+Neander Customer Onboarding manages customer onboarding from reusable plans to go-live. Internal leads coordinate deadlines and dependencies. Invited contacts complete assigned work and share private evidence.
 
 See [managed runtime setup](docs/managed-runtime.md) and [PR evidence](docs/pr-evidence.md).
 
@@ -61,7 +61,7 @@ See the [release procedure](docs/acceptance.md) for source publication.
 
 ## Layout
 
-- `app/`: Harborstep UI and HTTP routes.
+- `app/`: Neander Customer Onboarding UI and HTTP routes.
 - `lib/`: onboarding workflow, authorization and managed service adapters.
 - `drizzle/`: explicit PostgreSQL migration and journal.
 - `.github/`: CI, CODEOWNERS and PR checklist.
@@ -71,6 +71,6 @@ See the [release procedure](docs/acceptance.md) for source publication.
 
 ## License
 
-Harborstep is available under the [MIT License](LICENSE). Third-party packages
+Neander Customer Onboarding is available under the [MIT License](LICENSE). Third-party packages
 retain their own licenses. See the [source release notes](docs/source-release.md)
 and [starter provenance](docs/starter-provenance.json).

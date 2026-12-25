@@ -129,8 +129,8 @@ test('email review requires both branded body formats, project context, matching
     type: 'inbox-capture', sender: 'mail@example.test', subject: 'Updated onboarding invitation 1',
     project: 'Cedar Tools', recipient: 'cedar@example.test', actionOrigin: deployment.origin,
     bodies: {
-      'text/html': { present: true, brand: 'Harborstep', project: 'Cedar Tools' },
-      'text/plain': { present: true, brand: 'Harborstep', project: 'Cedar Tools' },
+      'text/html': { present: true, brand: 'Neander Customer Onboarding', project: 'Cedar Tools' },
+      'text/plain': { present: true, brand: 'Neander Customer Onboarding', project: 'Cedar Tools' },
     },
     htmlActionDigest: 'e'.repeat(64), textActionDigest: 'e'.repeat(64), clients: { 375: client(375), 640: client(640) },
   };
@@ -161,8 +161,8 @@ test('email review requires both branded body formats, project context, matching
   const signIn = { ...identityKind, kind: 'identity-message-sign-in', rendered: true, disposition: 'mail' };
   const signInCapture = { ...record, kind: signIn.kind, disposition: 'mail',
     bodies: {
-      'text/html': { present: true, brand: 'Harborstep' },
-      'text/plain': { present: true, brand: 'Harborstep' },
+      'text/html': { present: true, brand: 'Neander Customer Onboarding' },
+      'text/plain': { present: true, brand: 'Neander Customer Onboarding' },
     },
     recipientContextVerified: true, deploymentActionVerified: true };
   assert.deepEqual(verifyEmailRecord(signInCapture, signIn), verifyEmailRecord(record, context));

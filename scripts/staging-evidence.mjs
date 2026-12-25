@@ -82,7 +82,7 @@ export function verifyEmailRecord(record, { kind, deployment, rendered, project,
   for (const format of ['text/html', 'text/plain']) {
     const body = record.bodies?.[format];
     assert.equal(body?.present, true, `The reviewed message requires a ${format} body.`);
-    assert.equal(body.brand, 'Harborstep', `The ${format} body must identify Harborstep.`);
+    assert.equal(body.brand, 'Neander Customer Onboarding', `The ${format} body must identify Neander Customer Onboarding.`);
     if (project) assert.equal(body.project, project, `The ${format} body must identify the intended project.`);
   }
   if (project) {

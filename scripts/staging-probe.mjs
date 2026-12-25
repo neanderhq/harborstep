@@ -135,7 +135,7 @@ async function contact(name, address, project, { replaceCurrent, replaceExpired,
       fresh.setDefaultTimeout(15000);
       await fresh.goto(firstAddress);
       await get(fresh, '', 401);
-      await fresh.getByRole('link', { name: 'Sign in to Harborstep' }).click();
+      await fresh.getByRole('link', { name: 'Sign in to Neander Customer Onboarding' }).click();
       await fresh.getByLabel('Email address').fill(address);
       const [requested] = await Promise.all([
         fresh.waitForResponse(response => new URL(response.url()).origin === origin &&
@@ -224,7 +224,7 @@ try {
   await get(lead, '', 401);
   assert.equal((await lead.request.post(api + '/jobs/reminders', { maxRedirects: 0 })).status(), 401);
   await lead.goto(origin);
-  await lead.getByRole('link', { name: 'Sign in to Harborstep' }).waitFor();
+  await lead.getByRole('link', { name: 'Sign in to Neander Customer Onboarding' }).waitFor();
   await confirm('In this browser, sign in through the app with the designated Lead account.');
   const initial = await (await get(lead)).json();
   assert.equal(initial.actor.lead, true);
@@ -433,7 +433,7 @@ try {
     const taskAddress = origin + '/?project=' + cedar.id + '&task=' + approval.id;
     await freshCedar.goto(taskAddress);
     await freshCedar.getByRole('heading', { name: 'Customer onboarding', exact: true }).waitFor();
-    await freshCedar.getByRole('link', { name: 'Sign in to Harborstep', exact: true }).waitFor();
+    await freshCedar.getByRole('link', { name: 'Sign in to Neander Customer Onboarding', exact: true }).waitFor();
     await get(freshCedar, '', 401);
     await get(freshCedar, sharedPath, 401);
     await confirm('In the new Cedar browser, sign in again as the original Cedar contact.');

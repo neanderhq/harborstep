@@ -15,12 +15,12 @@ const notFound = () => new AppError(404, 'This item is unavailable.');
 
 function handleError(error: unknown) {
   if (error instanceof AppError) return json({ error: error.message }, error.status);
-  return json({ error: 'Harborstep could not finish the request. Try again.' }, 502);
+  return json({ error: 'Neander Customer Onboarding could not finish the request. Try again.' }, 502);
 }
 
 async function identity(request: NextRequest) {
   const value = await session(request.cookies.get(sessionCookie)?.value);
-  if (!value) throw new AppError(401, 'Sign in to open Harborstep.');
+  if (!value) throw new AppError(401, 'Sign in to open Neander Customer Onboarding.');
   return value;
 }
 
