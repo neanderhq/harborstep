@@ -5,13 +5,14 @@ import { cookieOptions, destination, equal, redeemSignInLink, revokeSession, sen
 import type { Identity } from '../../../../lib/identity';
 import { change, invitationDelivery, objectKey, origin, read, readObject, saveEvidence } from '../../../../lib/services';
 import { ensureReminderSchedule, runReminders, schedulerAuthorization } from '../../../../lib/reminders';
-
 import { body, readAction } from '../../../../lib/request-body';
+import { createSignInBudget } from '../../../../lib/sign-in-budget';
 
 type Context = { params: Promise<{ path?: string[] }> };
 const headers = { 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer' };
 const json = (result: unknown, status = 200) => NextResponse.json(result, { status, headers });
 const notFound = () => new AppError(404, 'This item is unavailable.');
+const checkSignInBudget = createSignInBudget();
 
 function handleError(error: unknown) {
   if (error instanceof AppError) return json({ error: error.message }, error.status);
@@ -129,11 +130,16 @@ export async function POST(request: NextRequest, { params }: Context) {
     }
     sameOrigin(request);
     if (path.join('/') === 'auth/link') {
-      await sendSignInLink(await readAction(request), destination(request.nextUrl.searchParams));
+      const input = await readAction(request, 2 * 1024);
+      checkSignInBudget('link', request.headers, input.email);
+      await sendSignInLink(input, destination(request.nextUrl.searchParams));
       return json({ accepted: true });
     }
     if (path.join('/') === 'auth/redeem') {
-      const user = await redeemSignInLink(await readAction(request));
+      // Leave room for a 2,048-character code even if JSON escapes each character.
+      const input = await readAction(request, 16 * 1024);
+      checkSignInBudget('redeem', request.headers);
+      const user = await redeemSignInLink(input);
       const response = json({ signedIn: true, destination: destination(request.nextUrl.searchParams).href });
       response.cookies.set(sessionCookie, await sessionValue(user), { ...cookieOptions, maxAge: sessionSeconds });
       return response;
