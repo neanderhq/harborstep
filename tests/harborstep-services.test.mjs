@@ -1152,6 +1152,80 @@ test('a lead can recover capacity one item at a time on a legacy full task', asy
   assert.deepEqual(fixture.workspace().legacyEvidenceRemovals, []);
 });
 
+test('retrying a removed keyed comment leaves its recovered slot free', async t => {
+  const state = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
+  const task = state.projects[0].tasks[0];
+  task.comments = Array.from({ length: taskCommentLimit - 1 }, (_, index) => ({
+    id: 'note-' + index, author: lead.name, text: 'Existing internal note', at: '2026-01-01T00:00:00Z', visibility: 'lead',
+  }));
+  const fixture = mailFixture(t, state);
+  const { call } = await workspaceRoute();
+  const post = (actor, data) => call('', { actor, data: { project: project.id, task: task.id, ...data } });
+  const comment = { action: 'comment', text: 'Shared note', creationKey: 'shared-note' };
+  const original = await post(contact, comment);
+  assert.equal(original.status, 200);
+  const storedTask = () => fixture.workspace().projects[0].tasks[0];
+  const removed = storedTask().comments.at(-1);
+  assert.equal((await post(lead, { action: 'remove-comment', item: removed.id })).status, 200);
+
+  const retry = await post(contact, comment);
+  assert.equal(retry.status, 200);
+  assert.deepEqual(await retry.json(), await original.json());
+  const mismatch = await post(contact, { ...comment, text: 'Changed note' });
+  assert.equal(mismatch.status, 409);
+  assert.match((await mismatch.json()).error, /already saved with different details/);
+  assert.equal(storedTask().comments.length, taskCommentLimit - 1);
+  const history = await (await call('projects/project/tasks/task/comments', { actor: contact })).json();
+  assert.deepEqual(history.comments, []);
+  const leadView = await (await call('projects/project', { actor: lead })).json();
+  assert.ok(!('removedCommentReceipts' in leadView.tasks[0]));
+  assert.equal((await post(lead, { action: 'comment', text: 'New internal note' })).status, 200);
+  assert.equal(storedTask().comments.at(-1).text, 'New internal note');
+});
+
+test('retrying a removed keyed upload leaves its recovered slot free without writing an object', async t => {
+  const state = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
+  const task = state.projects[0].tasks[0];
+  task.files = Array.from({ length: taskEvidenceLimit - 1 }, (_, index) => ({
+    id: 'file-' + index, name: 'Existing internal file', size: 1, visibility: 'lead',
+  }));
+  const fixture = mailFixture(t, state);
+  let storageWrites = 0;
+  const { objects } = evidenceStorageFixture(t, { beforeCreate: () => { storageWrites++; } });
+  const { call } = await workspaceRoute();
+  const original = await uploadEvidence(call, 'shared-file');
+  assert.equal(original.status, 201);
+  const saved = await original.json();
+  const leadView = async () => (await (await call('projects/project', { actor: lead })).json()).tasks[0];
+  const file = (await leadView()).files.find(item => item.id === saved.id);
+  assert.equal((await call('', { actor: lead, data: {
+    action: 'remove-evidence', project: project.id, task: task.id, item: file.removalKey,
+  } })).status, 200);
+  await reclaimEvidence();
+  assert.equal(objects.size, 0);
+
+  const retry = await uploadEvidence(call, 'shared-file');
+  assert.equal(retry.status, 201);
+  assert.deepEqual(await retry.json(), saved);
+  const mismatch = await uploadEvidence(call, 'shared-file', [9]);
+  assert.equal(mismatch.status, 409);
+  assert.match((await mismatch.json()).error, /already saved with different details/);
+  assert.equal(storageWrites, 1);
+  assert.equal(objects.size, 0);
+  assert.deepEqual(fixture.workspace().evidenceReservations, []);
+  assert.equal((await call('evidence/project/task/' + saved.id, { actor: contact })).status, 404);
+  const recovered = await leadView();
+  assert.ok(!('removedEvidenceReceipts' in recovered));
+  assert.equal(recovered.files.length, taskEvidenceLimit - 1);
+  assert.ok(recovered.files.every(item => item.id !== saved.id));
+  assert.equal((await call('evidence/project/task', {
+    actor: lead, rawBody: new Uint8Array([2]),
+    headers: { 'X-Evidence-Name': 'internal.txt', 'X-Evidence-Visibility': 'lead', 'X-Evidence-Key': 'recovered' },
+  })).status, 201);
+  assert.equal(storageWrites, 2);
+  assert.equal((await leadView()).files.length, taskEvidenceLimit);
+});
+
 test('overlapping evidence uploads can retain only one object for the last slot', { timeout: 5000 }, async t => {
   const state = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
   const task = state.projects[0].tasks[0];

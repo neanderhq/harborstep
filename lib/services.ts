@@ -290,7 +290,8 @@ export async function saveEvidence(
     if (visibility === 'customer' && task.owner !== 'customer') {
       throw new AppError(400, 'Internal tasks can only hold internal evidence.');
     }
-    const existing = task.files.find(file => file.id === fileId);
+    const existing = task.files.find(file => file.id === fileId) ??
+      task.removedEvidenceReceipts?.find(receipt => receipt.id === fileId);
     const reservations = workspace.evidenceReservations?.filter(row => row.project === projectId && row.task === taskId) ?? [];
     const pending = reservations.find(row => row.fileId === fileId);
     if ((existing && existing.fingerprint !== fingerprint) || (pending && pending.fingerprint !== fingerprint)) {
