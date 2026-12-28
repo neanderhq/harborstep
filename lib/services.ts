@@ -3,7 +3,7 @@ import { createRequire } from 'node:module';
 import { Pool } from 'pg';
 import { SESv2Client, SendEmailCommand } from '@aws-sdk/client-sesv2';
 import type { Storage } from '@google-cloud/storage';
-import { AppError, currentRecipient, date, deferMail, digest, id, invitationSendFenced, invitationStatus, mailCutoff, pendingMail, projectFor, taskFor } from './workflow.ts';
+import { AppError, currentRecipient, date, deferMail, digest, id, invitationSendFenced, invitationStatus, mailCutoff, pendingMail, projectFor, sharedEvidenceLimit, taskEvidenceLimit, taskFor } from './workflow.ts';
 import type { Actor, Evidence, Lead, Mail, Owner, Workspace } from './workflow.ts';
 
 const integrationTimeout = 12_000;
@@ -268,8 +268,10 @@ const reservedKey = (objectId: string) => evidencePrefix + objectId;
 const reservationDuration = 15 * 60_000;
 const uploadWindow = 2 * integrationTimeout;
 
+const legacyEvidenceKey = (project: string, task: string, file: string) => `harborstep/${project}/${task}/${file}`;
+
 export const objectKey = (project: string, task: string, file: Evidence) =>
-  file.objectId ? reservedKey(file.objectId) : `harborstep/${project}/${task}/${file.id}`;
+  file.objectId ? reservedKey(file.objectId) : legacyEvidenceKey(project, task, file.id);
 
 export async function saveEvidence(
   projectId: string, taskId: string, actorFor: (leads: Lead[]) => Actor,
@@ -294,25 +296,33 @@ export async function saveEvidence(
     if ((existing && existing.fingerprint !== fingerprint) || (pending && pending.fingerprint !== fingerprint)) {
       throw new AppError(409, 'This upload already saved with different details. Choose the file again.');
     }
-    return { task, fileId, existing, pending, reservedCount: reservations.length };
+    return { task, fileId, existing, pending, reservations };
   }
 
   const { state, leads } = await read();
   const completed = target(state, leads).existing;
   if (completed) return completed.id;
   const reservation = await change((workspace, roster) => {
-    const { task, fileId, existing, pending, reservedCount } = target(workspace, roster);
+    const { task, fileId, existing, pending, reservations } = target(workspace, roster);
     if (existing) return { fileId };
     const now = Date.now();
     if (pending) {
       if (pending.reclaiming || pending.expiresAt - now < uploadWindow) throw expired();
       return { fileId, pending };
     }
-    if (task.files.length + reservedCount >= 30) throw new AppError(409, 'This task has reached its evidence limit.');
+    if (task.files.length + reservations.length >= taskEvidenceLimit) {
+      throw new AppError(409, 'This task has reached its evidence limit.');
+    }
+    if (visibility === 'customer') {
+      const shared = task.files.filter(file => file.visibility === 'customer').length;
+      // Reservations from before the split may belong to contacts. Count them as shared until they settle.
+      const sharedPending = reservations.filter(row => row.visibility !== 'lead').length;
+      if (shared + sharedPending >= sharedEvidenceLimit) throw new AppError(409, 'This task has reached its shared evidence limit.');
+    }
     const storageId = workspace.evidenceStorageId ??= id();
     const created = {
       project: projectId, task: taskId, fileId, objectId: storageId + '/' + objectId, fingerprint,
-      expiresAt: now + reservationDuration,
+      expiresAt: now + reservationDuration, visibility,
     };
     (workspace.evidenceReservations ??= []).push(created);
     return { fileId, pending: created };
@@ -396,11 +406,40 @@ async function reclaimLateEvidence(state: Workspace) {
   if (results.some(result => result.status === 'rejected')) throw new Error('Evidence cleanup needs another attempt.');
 }
 
+async function reclaimRemovedLegacyEvidence(state: Workspace) {
+  if (!state.legacyEvidenceRemovals?.length) return;
+  // Failed keys go to the back so they cannot stall cleanup of later removals.
+  const keyFor = ({ project, task, file }: NonNullable<Workspace['legacyEvidenceRemovals']>[number]) =>
+    legacyEvidenceKey(project, task, file);
+  const keys = state.legacyEvidenceRemovals.slice(0, 8).map(keyFor);
+  const results = await Promise.allSettled(keys.map(async key => {
+    try {
+      const [metadata] = await evidenceBucket().file(key).getMetadata();
+      await deleteEvidenceGeneration(key, metadata.generation);
+    } catch (error) {
+      if (storageCode(error) !== 404) throw error;
+    }
+    return key;
+  }));
+  const attempted = new Set(keys);
+  const removed = new Set(results.flatMap(result => result.status === 'fulfilled' ? [result.value] : []));
+  await change(workspace => {
+    const rows = workspace.legacyEvidenceRemovals ?? [];
+    workspace.legacyEvidenceRemovals = [
+      ...rows.filter(row => !attempted.has(keyFor(row))),
+      ...rows.filter(row => attempted.has(keyFor(row)) && !removed.has(keyFor(row))),
+    ];
+  });
+  if (results.some(result => result.status === 'rejected')) throw new Error('Evidence cleanup needs another attempt.');
+}
+
 export async function reclaimEvidence() {
   try {
     const { state } = await read();
     // Inventory catches a provider write that arrives after its reservation was reclaimed.
-    const results = await Promise.allSettled([reclaimExpiredEvidence(state), reclaimLateEvidence(state)]);
+    const results = await Promise.allSettled([
+      reclaimExpiredEvidence(state), reclaimLateEvidence(state), reclaimRemovedLegacyEvidence(state),
+    ]);
     if (results.every(result => result.status === 'fulfilled')) return;
   } catch { /* Cleanup can retry on the next scheduled invocation. */ }
   console.warn('Harborstep evidence cleanup needs another attempt.');
