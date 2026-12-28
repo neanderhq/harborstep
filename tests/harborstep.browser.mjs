@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { after, before, test } from 'node:test';
 import { chromium, expect } from '@playwright/test';
-import { apply, commentPage, commentPageSize, snapshot, taskFor, projectFor, evidenceFor } from '../lib/workflow.ts';
+import { apply, commentPage, commentPageSize, snapshot, taskFor, projectFor, evidenceFor, taskCommentLimit, taskEvidenceLimit } from '../lib/workflow.ts';
 import { mailMessage } from '../lib/services.ts';
 import { freePort, waitReady } from '../scripts/test-server.mjs';
 
@@ -802,6 +802,51 @@ test('older comments stay accessible across pages and respect the task audience'
   await desktop.getByRole('button', { name: 'Older comments' }).click();
   await expect(desktop.getByText('Earlier internal note')).toBeVisible();
   await expect(desktop.getByText(longNote, { exact: true })).toBeVisible();
+});
+
+test('only the lead sees recovery controls on full tasks and can confirm one removal per section', async t => {
+  const state = workspace();
+  const project = launch(state);
+  apply(state, lead, { action: 'invite', project: project.id, email: contact.email }, leads);
+  apply(state, contact, { action: 'redeem', token: state.mail[0].token }, leads);
+  const task = project.tasks[0];
+  task.comments = Array.from({ length: taskCommentLimit }, (_, index) => ({
+    id: 'note-' + index, author: contact.name, text: 'Note ' + index, at: '2026-01-01T00:00:00Z', visibility: 'customer',
+  }));
+  task.files = Array.from({ length: taskEvidenceLimit }, (_, index) => ({
+    id: 'file-' + index, name: 'File ' + index, size: 1, visibility: 'customer',
+  }));
+  const address = origin + '/?project=' + project.id + '&task=' + task.id;
+  const desktop = await session(t, state, contact);
+  await desktop.goto(address);
+  await expect(desktop.getByRole('link', { name: 'File 0' })).toBeVisible();
+  await expect(desktop.getByRole('button', { name: /^Remove (comment|evidence)/ })).toHaveCount(0);
+
+  const phone = await session(t, state, lead, { phone: true });
+  await phone.goto(address);
+  const removeFile = phone.getByRole('button', { name: 'Remove evidence File 0', exact: true });
+  await expect(removeFile).toBeVisible();
+  assert.ok((await removeFile.boundingBox()).height >= 44);
+  assert.ok(await phone.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  phone.once('dialog', dialog => dialog.dismiss());
+  await removeFile.click();
+  await expect(phone.getByRole('link', { name: 'File 0' })).toBeVisible();
+  phone.once('dialog', dialog => dialog.accept());
+  await removeFile.focus();
+  await phone.keyboard.press('Enter');
+  await expect(phone.getByRole('heading', { name: 'Private evidence' })).toBeFocused();
+  await expect(phone.getByRole('link', { name: 'File 0' })).toHaveCount(0);
+  await expect(phone.getByRole('button', { name: /^Remove evidence/ })).toHaveCount(0);
+
+  const removeComment = phone.getByRole('button', { name: 'Remove comment by Contact, Note 99', exact: true });
+  phone.once('dialog', dialog => dialog.accept());
+  await removeComment.focus();
+  await phone.keyboard.press('Enter');
+  await expect(phone.getByRole('heading', { name: 'Comments' })).toBeFocused();
+  await expect(phone.getByText('Note 99', { exact: true })).toHaveCount(0);
+  await expect(phone.getByRole('button', { name: /^Remove comment/ })).toHaveCount(0);
+  assert.equal(task.comments.length, taskCommentLimit - 1);
+  assert.equal(task.files.length, taskEvidenceLimit - 1);
 });
 
 test('invitation form retries after a lost response without replacing the first link', async t => {

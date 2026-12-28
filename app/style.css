@@ -147,6 +147,8 @@ progress::-moz-progress-bar { background: var(--blue-start); border-radius: 999p
 .comments p { margin-top: .3rem; white-space: pre-wrap; }
 .attachments li { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; font-size: .875rem; }
 .attachments a { overflow-wrap: anywhere; }
+.remove-task-item { min-height: 44px; }
+.comments .remove-task-item { margin-top: .5rem; }
 .notice, .feedback { margin-bottom: .85rem; padding: .55rem .8rem; border-radius: .5rem; font-size: .875rem; }
 .notice:not(.danger), .feedback { background: var(--muted); }
 .welcome { min-height: 100dvh; display: grid; grid-template-rows: 56px 1fr; background: var(--sidebar); }

@@ -8,12 +8,12 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Pool } from 'pg';
 import { SendEmailCommand, SESv2Client } from '@aws-sdk/client-sesv2';
 import { CreateScheduleCommand, SchedulerClient } from '@aws-sdk/client-scheduler';
-import { change, deliver, invitationDelivery } from '../lib/services.ts';
+import { change, deliver, invitationDelivery, reclaimEvidence } from '../lib/services.ts';
 import { destination, redeemSignInLink, sendSignInLink, session, sessionValue } from '../lib/identity.ts';
 import { readSignInLink } from '../lib/sign-in-link.ts';
 import { ensureReminderSchedule, runReminders, schedulerAuthorization } from '../lib/reminders.ts';
 import { handler } from '../lambda/reminders.mjs';
-import { apply, commentPageSize, digest, projectFor, queueReminders, reconcileReminder, seedTemplate, snapshot, taskCommentLimit, taskFor } from '../lib/workflow.ts';
+import { apply, commentPageSize, digest, projectFor, queueReminders, reconcileReminder, seedTemplate, sharedCommentLimit, sharedEvidenceLimit, snapshot, taskCommentLimit, taskEvidenceLimit, taskFor } from '../lib/workflow.ts';
 
 const appOrigin = 'https://harborstep.example.test';
 const { Bucket, File } = createRequire(import.meta.url)('@google-cloud/storage');
@@ -1013,6 +1013,217 @@ const uploadEvidence = (call, key, bytes = [1, 2, 3]) => call('evidence/project/
   actor: contact,
   headers: { 'X-Evidence-Name': 'approval.txt', 'X-Evidence-Visibility': 'customer', 'X-Evidence-Key': key },
   rawBody: new Uint8Array(bytes),
+});
+
+test('the shared comment allowance leaves internal capacity and preserves aggregate limits and retries', async t => {
+  const state = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
+  const task = state.projects[0].tasks[0];
+  task.comments = Array.from({ length: taskCommentLimit - 2 }, (_, index) => ({
+    id: 'note-' + index, author: lead.name, text: 'Existing note', at: '2026-01-01T00:00:00Z',
+    visibility: index < sharedCommentLimit - 1 ? 'customer' : 'lead',
+  }));
+  const fixture = mailFixture(t, state);
+  const { call } = await workspaceRoute();
+  const post = (actor, creationKey, visibility) => call('', { actor, data: {
+    action: 'comment', project: project.id, task: task.id, creationKey, visibility, text: creationKey,
+  } });
+  assert.equal((await post(contact, 'last-shared', 'customer')).status, 200);
+  const sharedDenied = await post(contact, 'over-shared', 'customer');
+  assert.equal(sharedDenied.status, 409);
+  assert.match((await sharedDenied.json()).error, /shared comment limit/);
+  assert.equal((await post(lead, 'internal-note', 'lead')).status, 200);
+  const totalDenied = await post(lead, 'over-total', 'lead');
+  assert.equal(totalDenied.status, 409);
+  assert.match((await totalDenied.json()).error, /its comment limit/);
+  assert.equal((await post(lead, 'internal-note', 'lead')).status, 200);
+  assert.equal((await post(contact, 'last-shared', 'customer')).status, 200);
+  const saved = fixture.workspace().projects[0].tasks[0].comments;
+  assert.equal(saved.length, taskCommentLimit);
+  assert.equal(saved.filter(item => item.visibility === 'customer').length, sharedCommentLimit);
+  assert.equal(saved.at(-1).visibility, 'lead');
+  assert.equal(saved.at(-1).text, 'internal-note');
+});
+
+test('pending shared evidence counts against its allowance while an internal upload can use the last slot', { timeout: 5000 }, async t => {
+  const state = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
+  const task = state.projects[0].tasks[0];
+  task.files = Array.from({ length: taskEvidenceLimit - 2 }, (_, index) => ({
+    id: 'file-' + index, name: 'Existing file', size: 1, visibility: index < sharedEvidenceLimit - 1 ? 'customer' : 'lead',
+  }));
+  const fixture = mailFixture(t, state);
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const { objects } = evidenceStorageFixture(t, {
+    async beforeCreate(bytes) {
+      if (bytes[0] === 1) {
+        started.resolve();
+        await finish.promise;
+      }
+    },
+  });
+  const { call } = await workspaceRoute();
+  const internal = key => call('evidence/project/task', {
+    actor: lead, rawBody: new Uint8Array([2]),
+    headers: { 'X-Evidence-Name': 'internal.txt', 'X-Evidence-Visibility': 'lead', 'X-Evidence-Key': key },
+  });
+  const shared = uploadEvidence(call, 'last-shared');
+  let internalFile;
+  try {
+    await Promise.race([started.promise, shared.then(() => assert.fail('The shared reservation did not reach storage.'))]);
+    const sharedDenied = await uploadEvidence(call, 'over-shared');
+    assert.equal(sharedDenied.status, 409);
+    assert.match((await sharedDenied.json()).error, /shared evidence limit/);
+    const response = await internal('internal');
+    assert.equal(response.status, 201);
+    internalFile = await response.json();
+    const totalDenied = await internal('over-total');
+    assert.equal(totalDenied.status, 409);
+    assert.match((await totalDenied.json()).error, /its evidence limit/);
+  } finally {
+    finish.resolve();
+  }
+  const sharedFile = await shared;
+  assert.equal(sharedFile.status, 201);
+  const sharedReplay = await uploadEvidence(call, 'last-shared');
+  assert.equal(sharedReplay.status, 201);
+  assert.deepEqual(await sharedReplay.json(), await sharedFile.json());
+  const internalReplay = await internal('internal');
+  assert.equal(internalReplay.status, 201);
+  assert.deepEqual(await internalReplay.json(), internalFile);
+  const saved = fixture.workspace().projects[0].tasks[0].files;
+  assert.equal(saved.length, taskEvidenceLimit);
+  assert.equal(saved.filter(item => item.visibility === 'customer').length, sharedEvidenceLimit);
+  assert.equal(saved.find(item => item.id === internalFile.id).visibility, 'lead');
+  assert.equal((await call('evidence/project/task/' + internalFile.id, { actor: contact })).status, 404);
+  assert.deepEqual(fixture.workspace().evidenceReservations, []);
+  assert.equal(objects.size, 2);
+});
+
+test('a lead can recover capacity one item at a time on a legacy full task', async t => {
+  const state = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
+  const task = state.projects[0].tasks[0];
+  task.comments = Array.from({ length: taskCommentLimit }, (_, index) => ({
+    id: 'note-' + index, author: contact.name, text: 'Existing shared note', at: '2026-01-01T00:00:00Z', visibility: 'customer',
+  }));
+  task.files = Array.from({ length: taskEvidenceLimit }, (_, index) => ({
+    id: 'file-' + index, name: 'Existing shared file', size: 1, visibility: 'customer',
+  }));
+  const fixture = mailFixture(t, state);
+  const { objects } = evidenceStorageFixture(t);
+  const removedKey = 'harborstep/project/task/file-0';
+  const retainedKey = 'harborstep/project/task/file-1';
+  for (const key of [removedKey, retainedKey]) objects.set(key, { bytes: Buffer.from([1]), generation: '1' });
+  const { call } = await workspaceRoute();
+  const view = async actor => (await (await call('projects/project', { actor })).json()).tasks[0];
+  const leadTask = await view(lead);
+  const contactTask = await view(contact);
+  assert.equal(leadTask.canRemoveComment, true);
+  assert.equal(contactTask.canRemoveComment, false);
+  assert.ok(contactTask.files.every(file => !('removalKey' in file)));
+  const post = (actor, data) => call('', { actor, data: { project: project.id, task: task.id, ...data } });
+  const removeComment = { action: 'remove-comment', item: 'note-0' };
+  const removeFile = { action: 'remove-evidence', item: leadTask.files[0].removalKey };
+  assert.equal((await post(contact, removeComment)).status, 404);
+  assert.equal((await post(contact, removeFile)).status, 404);
+  assert.equal((await post(lead, removeComment)).status, 200);
+  assert.equal((await post(lead, removeFile)).status, 200);
+  assert.equal((await post(lead, { ...removeComment, item: 'note-1' })).status, 409);
+  assert.equal((await post(lead, { ...removeFile, item: leadTask.files[1].removalKey })).status, 409);
+  assert.equal((await call('evidence/project/task/file-0', { actor: lead })).status, 404);
+  assert.equal((await post(contact, { action: 'comment', text: 'New shared note' })).status, 409);
+  assert.equal((await uploadEvidence(call, 'new-shared')).status, 409);
+  assert.equal((await post(lead, { action: 'comment', text: 'New internal note' })).status, 200);
+  assert.equal((await call('evidence/project/task', {
+    actor: lead, rawBody: new Uint8Array([2]),
+    headers: { 'X-Evidence-Name': 'internal.txt', 'X-Evidence-Visibility': 'lead', 'X-Evidence-Key': 'recovered' },
+  })).status, 201);
+  assert.equal((await post(lead, removeComment)).status, 200);
+  assert.equal((await post(lead, removeFile)).status, 200);
+  const saved = fixture.workspace().projects[0].tasks[0];
+  assert.equal(saved.comments.length, taskCommentLimit);
+  assert.equal(saved.files.length, taskEvidenceLimit);
+  assert.equal(saved.comments.some(comment => comment.id === 'note-0'), false);
+  assert.equal(saved.files.some(file => file.id === 'file-0'), false);
+  assert.equal(saved.comments.at(-1).visibility, 'lead');
+  assert.equal(saved.files.at(-1).visibility, 'lead');
+  await reclaimEvidence();
+  assert.equal(objects.has(removedKey), false);
+  assert.equal(objects.has(retainedKey), true);
+  assert.deepEqual(fixture.workspace().legacyEvidenceRemovals, []);
+});
+
+test('retrying a removed keyed comment leaves its recovered slot free', async t => {
+  const state = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
+  const task = state.projects[0].tasks[0];
+  task.comments = Array.from({ length: taskCommentLimit - 1 }, (_, index) => ({
+    id: 'note-' + index, author: lead.name, text: 'Existing internal note', at: '2026-01-01T00:00:00Z', visibility: 'lead',
+  }));
+  const fixture = mailFixture(t, state);
+  const { call } = await workspaceRoute();
+  const post = (actor, data) => call('', { actor, data: { project: project.id, task: task.id, ...data } });
+  const comment = { action: 'comment', text: 'Shared note', creationKey: 'shared-note' };
+  const original = await post(contact, comment);
+  assert.equal(original.status, 200);
+  const storedTask = () => fixture.workspace().projects[0].tasks[0];
+  const removed = storedTask().comments.at(-1);
+  assert.equal((await post(lead, { action: 'remove-comment', item: removed.id })).status, 200);
+
+  const retry = await post(contact, comment);
+  assert.equal(retry.status, 200);
+  assert.deepEqual(await retry.json(), await original.json());
+  const mismatch = await post(contact, { ...comment, text: 'Changed note' });
+  assert.equal(mismatch.status, 409);
+  assert.match((await mismatch.json()).error, /already saved with different details/);
+  assert.equal(storedTask().comments.length, taskCommentLimit - 1);
+  const history = await (await call('projects/project/tasks/task/comments', { actor: contact })).json();
+  assert.deepEqual(history.comments, []);
+  const leadView = await (await call('projects/project', { actor: lead })).json();
+  assert.ok(!('removedCommentReceipts' in leadView.tasks[0]));
+  assert.equal((await post(lead, { action: 'comment', text: 'New internal note' })).status, 200);
+  assert.equal(storedTask().comments.at(-1).text, 'New internal note');
+});
+
+test('retrying a removed keyed upload leaves its recovered slot free without writing an object', async t => {
+  const state = { plans: [], projects: [structuredClone(project)], invites: [], mail: [] };
+  const task = state.projects[0].tasks[0];
+  task.files = Array.from({ length: taskEvidenceLimit - 1 }, (_, index) => ({
+    id: 'file-' + index, name: 'Existing internal file', size: 1, visibility: 'lead',
+  }));
+  const fixture = mailFixture(t, state);
+  let storageWrites = 0;
+  const { objects } = evidenceStorageFixture(t, { beforeCreate: () => { storageWrites++; } });
+  const { call } = await workspaceRoute();
+  const original = await uploadEvidence(call, 'shared-file');
+  assert.equal(original.status, 201);
+  const saved = await original.json();
+  const leadView = async () => (await (await call('projects/project', { actor: lead })).json()).tasks[0];
+  const file = (await leadView()).files.find(item => item.id === saved.id);
+  assert.equal((await call('', { actor: lead, data: {
+    action: 'remove-evidence', project: project.id, task: task.id, item: file.removalKey,
+  } })).status, 200);
+  await reclaimEvidence();
+  assert.equal(objects.size, 0);
+
+  const retry = await uploadEvidence(call, 'shared-file');
+  assert.equal(retry.status, 201);
+  assert.deepEqual(await retry.json(), saved);
+  const mismatch = await uploadEvidence(call, 'shared-file', [9]);
+  assert.equal(mismatch.status, 409);
+  assert.match((await mismatch.json()).error, /already saved with different details/);
+  assert.equal(storageWrites, 1);
+  assert.equal(objects.size, 0);
+  assert.deepEqual(fixture.workspace().evidenceReservations, []);
+  assert.equal((await call('evidence/project/task/' + saved.id, { actor: contact })).status, 404);
+  const recovered = await leadView();
+  assert.ok(!('removedEvidenceReceipts' in recovered));
+  assert.equal(recovered.files.length, taskEvidenceLimit - 1);
+  assert.ok(recovered.files.every(item => item.id !== saved.id));
+  assert.equal((await call('evidence/project/task', {
+    actor: lead, rawBody: new Uint8Array([2]),
+    headers: { 'X-Evidence-Name': 'internal.txt', 'X-Evidence-Visibility': 'lead', 'X-Evidence-Key': 'recovered' },
+  })).status, 201);
+  assert.equal(storageWrites, 2);
+  assert.equal((await leadView()).files.length, taskEvidenceLimit);
 });
 
 test('overlapping evidence uploads can retain only one object for the last slot', { timeout: 5000 }, async t => {

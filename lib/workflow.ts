@@ -10,12 +10,14 @@ type StoredPlan = Plan & { creationRequest?: CreationRequest };
 export type Evidence = { id: string; name: string; size: number; visibility: Owner; fingerprint?: string; objectId?: string };
 type EvidenceReservation = {
   project: string; task: string; fileId: string; objectId: string; fingerprint: string;
-  expiresAt: number; reclaiming?: true;
+  expiresAt: number; reclaiming?: true; visibility?: Owner;
 };
 export type Task = Omit<PlanTask, 'days'> & {
   due: string; assignee: string; completedAt?: string; version?: number;
   comments: { id: string; author: string; text: string; at: string; visibility: Owner; creationRequest?: CreationRequest }[];
   files: Evidence[];
+  removedCommentReceipts?: { creationRequest: CreationRequest }[];
+  removedEvidenceReceipts?: { id: string; fingerprint: string; objectId?: string }[];
 };
 export type Project = {
   id: string; name: string; customer: string; plan: string; lead: string; liveAt?: string;
@@ -39,6 +41,7 @@ export type Workspace = {
   plans: StoredPlan[]; projects: Project[]; invites: Invite[]; mail: Mail[];
   inviteRequests?: InviteRequest[]; templateSeeded?: true;
   evidenceReservations?: EvidenceReservation[];
+  legacyEvidenceRemovals?: { project: string; task: string; file: string }[];
   evidenceStorageId?: string;
   evidenceSweepPage?: string;
   reminderSchedule?: { fingerprint: string; arn: string; lastRun?: string; invocation?: string };
@@ -136,7 +139,12 @@ export function evidenceFor(state: Workspace, actor: Actor, projectId: string, t
 }
 
 export const taskCommentLimit = 100;
+export const sharedCommentLimit = 90;
+export const taskEvidenceLimit = 30;
+export const sharedEvidenceLimit = 25;
 export const commentPageSize = 20;
+
+const evidenceRemovalKey = (file: Evidence) => digest(file.objectId ?? file.id);
 
 export function commentPage(task: Task, actor: Actor, before?: string) {
   const visible = (comment: Task['comments'][number]) => actor.lead || comment.visibility === 'customer';
@@ -186,10 +194,16 @@ export function snapshot(state: Workspace, actor: Actor, leads: Lead[], now = ne
       ).map(mail => mail.to) : [],
       tasks: project.tasks.filter(task => actor.lead || (task.owner === 'customer' && task.assignee === actor.email))
         .map(task => ({
-          ...task, version: actor.lead ? task.version ?? 0 : undefined,
+          id: task.id, title: task.title, milestone: task.milestone, owner: task.owner,
+          due: task.due, assignee: task.assignee, completedAt: task.completedAt,
+          version: actor.lead ? task.version ?? 0 : undefined,
           blocked: blocked(project, task), dependencies: actor.lead ? task.dependencies : [],
+          canRemoveComment: actor.lead && task.comments.length >= taskCommentLimit,
           files: task.files.filter(file => actor.lead || file.visibility === 'customer')
-            .map(({ id, name, size, visibility }) => ({ id, name, size, visibility })),
+            .map(file => ({
+              id: file.id, name: file.name, size: file.size, visibility: file.visibility,
+              removalKey: actor.lead && task.files.length >= taskEvidenceLimit ? evidenceRemovalKey(file) : undefined,
+            })),
           ...commentPage(task, actor),
         })),
     })),
@@ -472,11 +486,49 @@ export function apply(state: Workspace, actor: Actor, input: Record<string, unkn
     if (visibility === 'customer' && task.owner !== 'customer') throw new AppError(409, 'This task is internal.');
     const text = field(input.text, 'a comment', 3000);
     const request = creationRequest(actor, input.creationKey, [visibility, text]);
-    if (replayCreation(task.comments, request)) return;
+    if (replayCreation(task.comments, request) || replayCreation(task.removedCommentReceipts ?? [], request)) return;
     if (task.comments.length >= taskCommentLimit) throw new AppError(409, 'This task has reached its comment limit.');
+    if (visibility === 'customer' && task.comments.filter(item => item.visibility === 'customer').length >= sharedCommentLimit) {
+      throw new AppError(409, 'This task has reached its shared comment limit.');
+    }
     task.comments.push({
       id: id(), author: actor.name, text, at: now.toISOString(), visibility, creationRequest: request,
     });
+    return;
+  }
+  if (action === 'remove-comment' || action === 'remove-evidence') {
+    if (!actor.lead) throw missing();
+    const item = field(input.item, 'an item to remove');
+    if (action === 'remove-comment') {
+      const index = task.comments.findIndex(comment => comment.id === item);
+      if (index < 0) return;
+      if (task.comments.length < taskCommentLimit) throw new AppError(409, 'Comments can only be removed when the task is at its comment limit.');
+      const [{ creationRequest }] = task.comments.splice(index, 1);
+      if (creationRequest) {
+        // Keep the latest removals for retries without retaining the removed text.
+        const receipts = task.removedCommentReceipts ??= [];
+        receipts.push({ creationRequest });
+        if (receipts.length > taskCommentLimit) receipts.shift();
+      }
+      return;
+    }
+    const index = task.files.findIndex(file => evidenceRemovalKey(file) === item);
+    if (index < 0) return;
+    if (task.files.length < taskEvidenceLimit) throw new AppError(409, 'Evidence can only be removed when the task is at its evidence limit.');
+    // The inventory sweep already reclaims unreferenced files with reserved object IDs.
+    const file = task.files[index];
+    if (!file.objectId) {
+      const removals = state.legacyEvidenceRemovals ??= [];
+      if (removals.length >= 30) throw new AppError(409, 'Evidence cleanup is pending. Try again after the next cleanup.');
+      removals.push({ project: project.id, task: task.id, file: file.id });
+    }
+    // Keyed uploads use a digest as their ID. Unkeyed uploads have no replay identity.
+    if (file.fingerprint && /^[a-f0-9]{64}$/.test(file.id)) {
+      const receipts = task.removedEvidenceReceipts ??= [];
+      receipts.push({ id: file.id, fingerprint: file.fingerprint, objectId: file.objectId });
+      if (receipts.length > taskEvidenceLimit) receipts.shift();
+    }
+    task.files.splice(index, 1);
     return;
   }
   if (project.liveAt) throw new AppError(409, 'This project has already gone live.');

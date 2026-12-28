@@ -227,7 +227,9 @@ function TaskEditor({ task, project, options, run, pending, close }: {
   </form>;
 }
 
-function CommentHistory({ projectId, task, contactAudience }: { projectId: string; task: Task; contactAudience?: string }) {
+function CommentHistory({ projectId, task, contactAudience, removeComment, pending }: {
+  projectId: string; task: Task; contactAudience?: string; removeComment: (id: string) => Promise<boolean>; pending: boolean;
+}) {
   const [older, setOlder] = useState<ReturnType<typeof commentPage>>();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -258,6 +260,14 @@ function CommentHistory({ projectId, task, contactAudience }: { projectId: strin
     {contactAudience && <p className="muted" id="comment-audience">{contactAudience}</p>}
     {comments.length ? <ul className="comments">{comments.map(comment => <li key={comment.id}>
       <strong>{comment.author}</strong> <small>{displayDate(comment.at)} · {comment.visibility === 'lead' ? 'Internal only' : 'Shared with assigned contact'}</small><p>{comment.text}</p>
+      {task.canRemoveComment && <button type="button" className="remove-task-item" disabled={pending}
+        aria-label={'Remove comment by ' + comment.author + ', ' + comment.text.slice(0, 60)} onClick={async () => {
+          if (window.confirm('Permanently remove this comment to free one slot?') && await removeComment(comment.id)) {
+            setOlder(undefined);
+            setError('');
+            title.current?.focus();
+          }
+        }}>Remove comment</button>}
     </li>)}</ul> : <p className="muted">No comments yet.</p>}
     {(olderCommentsBefore || older) && <div className="inline-actions">
       {olderCommentsBefore && <button type="button" aria-disabled={loading} onClick={() => void loadOlder()}>Older comments</button>}
@@ -282,6 +292,7 @@ function TaskDetail({ project, task, data, run, upload, pending, expired }: {
   const [text, setText] = useState('');
   const [commentHistoryVersion, setCommentHistoryVersion] = useState(0);
   const detailTitle = useRef<HTMLHeadingElement>(null);
+  const evidenceTitle = useRef<HTMLHeadingElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const evidenceKey = useRef('');
   const commentKey = useRef('');
@@ -318,11 +329,16 @@ function TaskDetail({ project, task, data, run, upload, pending, expired }: {
       {data.actor.lead && task.dependencies.length > 0 && <p className="muted">Depends on {task.dependencies.map(key => project.tasks.find(item => item.id === key)?.title).join(', ')}</p>}
       {editing && data.actor.lead && <TaskEditor task={task} project={project} options={data.leads} run={run} close={() => setEditing(false)} pending={pending} />}
       <div className="detail-section">
-        <h3>Private evidence</h3>
+        <h3 ref={evidenceTitle} tabIndex={-1}>Private evidence</h3>
         {!data.actor.lead && <p className="muted" id="evidence-audience">{contactAudience}</p>}
         {task.files.length ? <ul className="attachments">{task.files.map(file => <li key={file.id}>
           <a href={`${api}/evidence/${project.id}/${task.id}/${file.id}`}>{file.name}</a>
           {data.actor.lead && <Badge>{file.visibility === 'lead' ? 'Internal' : 'Shared with contact'}</Badge>}
+          {file.removalKey && <button type="button" className="remove-task-item" disabled={pending}
+            aria-label={'Remove evidence ' + file.name} onClick={async () => {
+              if (window.confirm('Permanently remove this evidence file to free one slot?') &&
+                  await run({ ...action('remove-evidence'), item: file.removalKey })) evidenceTitle.current?.focus();
+            }}>Remove evidence</button>}
         </li>)}</ul> : <p className="muted">No evidence uploaded.</p>}
         <form className="inline-form" key={String(data.actor.lead)} onSubmit={async event => {
           event.preventDefault();
@@ -350,7 +366,8 @@ function TaskDetail({ project, task, data, run, upload, pending, expired }: {
       </div>
       <div className="detail-section">
         <CommentHistory key={JSON.stringify([data.actor.email, data.actor.lead, commentHistoryVersion])} projectId={project.id}
-          task={task} contactAudience={data.actor.lead ? undefined : contactAudience} />
+          task={task} contactAudience={data.actor.lead ? undefined : contactAudience} pending={pending}
+          removeComment={item => run({ ...action('remove-comment'), item })} />
         <form className="comment-form" key={String(data.actor.lead)} onSubmit={async event => {
           event.preventDefault();
           const target = event.currentTarget;
