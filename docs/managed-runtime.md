@@ -12,6 +12,7 @@ Harborstep runs one onboarding workspace per Neander deployment. The first publi
 | `HARBORSTEP_ORIGIN`, `HARBORSTEP_SESSION_SECRET` | Environment-specific links, signed app sessions and scoped scheduler authorization |
 | `NEANDER_AUTH_PROJECT_ID`, `NEANDER_AUTH_TENANT_ID`, `NEANDER_AUTH_API_KEY` | Native tenant email-link exchange and verified account lookup |
 | `NEANDER_AUTH_FIRST_PUBLISHER_URL`, `NEANDER_AUTH_CREDENTIAL_MODE`, `NEANDER_PUBLISHED_RUNTIME_URL` | Verified first publisher lookup through the shared runtime in `app-pass` mode |
+| `TRUSTED_CLIENT_IP_HEADER` | Optional Neander ingress binding for per-requester sign-in limits |
 | `NEANDER_STORAGE_BUCKET` | Private evidence storage through the Google Cloud Storage SDK and platform-provided Application Default Credentials |
 | `NEANDER_EMAIL_FROM`, `AWS_SES_CONFIGURATION_SET` | Managed sender and SES delivery configuration |
 | `AWS_REGION`, runtime AWS credentials, `AWS_SCHEDULER_GROUP`, `AWS_SCHEDULER_EXECUTION_ROLE_ARN`, `HARBORSTEP_REMINDER_FUNCTION_ARN` | Signed SES and Scheduler requests, Scheduler group and permission to invoke the declared function |
@@ -21,6 +22,8 @@ Neander runs the explicit migration profile before rollout. The runner takes a d
 Evidence uploads reserve a task slot in PostgreSQL before creating a private object. A retry with the same upload key can finish the reservation before it expires. Downloads recheck project membership, task ownership and file visibility before fetching completed evidence. The managed reminder job reclaims expired reservations and sweeps the workspace's evidence namespace using generation-matched deletes. Previously completed evidence retains its original object keys. Use normal database backups and bucket retention for recovery.
 
 Workspace sessions expire after eight hours and have individual records in PostgreSQL. Signing out deletes the current session record. Sessions issued before the session migration require a fresh sign-in.
+
+Sign-in requests have per-instance, one-minute budgets before workspace or identity work. When the trusted ingress address is unavailable, sign-in uses a shared fallback budget for that route. Link requests also have a separate budget per normalized email address.
 
 ## Scheduled reminders and mail
 

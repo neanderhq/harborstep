@@ -31,9 +31,9 @@ export async function body(request: Request, max: number) {
   return buffer;
 }
 
-export async function readAction(request: Request) {
-  // A dense 60-task plan can include 1,770 dependency identifiers, plus task fields.
-  const bytes = await body(request, 2 * 1024 * 1024);
+// A dense 60-task plan can include 1,770 dependency identifiers, plus task fields.
+export async function readAction(request: Request, max = 2 * 1024 * 1024) {
+  const bytes = await body(request, max);
   try {
     return record(JSON.parse(new TextDecoder().decode(bytes)));
   } catch {

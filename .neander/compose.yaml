@@ -40,6 +40,12 @@ x-neander:
       provider: Neander
       binding: public_origin
     - service: web
+      name: TRUSTED_CLIENT_IP_HEADER
+      required: false
+      source: provisioned
+      provider: Neander
+      binding: client_ip_header
+    - service: web
       name: HARBORSTEP_SESSION_SECRET
       required: true
       source: generated
